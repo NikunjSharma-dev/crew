@@ -89,7 +89,7 @@ def workload(sessions=8, tasks=12, delay=0.0, pool=10):
             files = rng.sample([f"f{i}.txt" for i in range(pool)], rng.choice((1, 1, 2)))
             c = w.crew(name, "claim", *files)
             times.append(c.seconds)
-            if c.returncode:
+            if c.returncode and "stale:" not in c.stderr:  # stale: the claim is ours, sync below
                 stats["busy" if "busy:" in c.stderr else "claim failed"] += 1
                 time.sleep(rng.random() * .3)
                 continue

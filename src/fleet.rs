@@ -146,10 +146,12 @@ impl Fleet<'_> {
         fs::write(self.r.gitdir.join(name), json!(tips).to_string()).map_err(|e| e.to_string())
     }
 
-    /// Read every shard in one connection.
+    /// Read every shard, and the main branch, in one connection.
     fn fetch(&self) -> Res<Tips> {
         let spec = format!("+{BOARD}*:{SEEN}*");
-        let args = ["fetch", "-q", "--prune", "--no-tags", "--no-write-fetch-head", REMOTE, &spec];
+        let main = self.main_branch(); // the `*` lets this succeed while the remote has no main yet
+        let main = format!("+refs/heads/{main}*:refs/remotes/{REMOTE}/{main}*");
+        let args = ["fetch", "-q", "--prune", "--no-tags", "--no-write-fetch-head", REMOTE, &spec, &main];
         let mut got = self.r.raw(&args)?;
         if got.code != 0 {
             std::thread::sleep(Duration::from_millis(200)); // another worktree may hold the ref lock
@@ -322,6 +324,23 @@ impl Fleet<'_> {
         }
     }
 
+    /// Refuse to work on an old copy: files changed on main that this worktree does not have yet.
+    fn current(&self, paths: &[String]) -> Res<()> {
+        let range = format!("HEAD...refs/remotes/{REMOTE}/{}", self.main_branch());
+        let mut args = vec!["--literal-pathspecs", "diff", "--no-renames", "--name-only", "-z", &range, "--"];
+        args.extend(paths.iter().map(String::as_str));
+        let got = self.r.raw(&args)?;
+        if got.code != 0 {
+            return Ok(()); // no commit here yet, or no main on the remote
+        }
+        let old = split0(&self.r.g(&args)?);
+        if old.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("stale: {} changed on {}; run `crew sync` first (the claim is yours)", old.join(", "), self.main_branch()))
+        }
+    }
+
     pub fn claim(&self, paths: &[String], task: &str) -> Res<Value> {
         self.need_me()?;
         let me = self.owner()?;
@@ -331,6 +350,7 @@ impl Fleet<'_> {
         let claims = self.claims_at(&known)?; // nobody can take a claim of ours while it is fresh
         let fresh = |p: &String| claims.get(p).is_some_and(|c| c["owner"] == json!(me) && c["until"].as_u64().unwrap_or(0) > now() + TTL / 2);
         if paths.iter().all(fresh) {
+            self.current(&paths)?;
             return Ok(json!({"claimed": paths}));
         }
         let short: String = task.chars().take(120).collect();
@@ -348,14 +368,19 @@ impl Fleet<'_> {
                 .map(|(shard, files)| (shard, json!({"type": "claimed", "files": files, "text": short})))
                 .collect())
         })?;
+        self.current(&paths)?;
         Ok(json!({"claimed": paths}))
     }
 
-    pub fn release(&self, text: &str, extra: Option<Value>) -> Res<Value> {
+    /// `changed` are landed files: their shards must move, claimed or not, so that a session
+    /// pushing from an old view is rejected and fetches the new main.
+    pub fn release(&self, text: &str, extra: Option<Value>, changed: &[String]) -> Res<Value> {
         self.need_me()?;
         let me = self.owner()?;
         let events = self.post(|claims| {
-            let mine: Vec<String> = claims.iter().filter(|(_, c)| c["owner"] == json!(me)).map(|(p, _)| p.clone()).collect();
+            let mut mine: Vec<String> = claims.iter().filter(|(_, c)| c["owner"] == json!(me)).map(|(p, _)| p.clone()).collect();
+            let unclaimed: Vec<String> = changed.iter().take(500).filter(|p| !mine.contains(p)).cloned().collect();
+            mine.extend(unclaimed);
             let mut groups = by_shard(&mine);
             if groups.is_empty() && extra.is_some() {
                 groups.insert("0".into(), vec![]); // a landing is announced even with no claims
@@ -552,8 +577,8 @@ impl Fleet<'_> {
             let sha = self.r.head().unwrap_or_default();
             if self.r.raw(&["push", "-q", REMOTE, &format!("HEAD:refs/heads/{main}")])?.code == 0 {
                 let text: String = message.chars().take(200).collect();
-                let changed: Vec<&String> = files.iter().take(50).collect();
-                self.release(&text, Some(json!({"type": "landed", "commit": short(&sha), "changed": changed})))?;
+                let shown: Vec<&String> = files.iter().take(50).collect();
+                self.release(&text, Some(json!({"type": "landed", "commit": short(&sha), "changed": shown})), &files)?;
                 return Ok(json!({"commit": short(&sha), "files": files}));
             }
         }

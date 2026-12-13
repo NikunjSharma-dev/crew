@@ -136,7 +136,7 @@ fn run(repo: &Repo, op: &str, a: &Value) -> Res<Value> {
             }
             f.claim(&p, s("task").unwrap_or(""))
         }
-        "release" => f.release("released", None),
+        "release" => f.release("released", None, &[]),
         "board" => f.board(),
         "news" => f.news().map(Value::from),
         "wait" => f.wait(&paths(), a["timeout"].as_u64().unwrap_or(1800)),

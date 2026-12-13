@@ -231,6 +231,22 @@ class FleetTest(unittest.TestCase):
         self.crew("a", "release")
         self.crew("b", "claim", "x.txt")
 
+    def test_claim_on_a_stale_copy_asks_for_sync(self):
+        self.crew("a", "claim", "x.txt")
+        self.write("a", "x.txt", "new\n")
+        self.crew("a", "land", "change x")
+        self.assertIn("stale: x.txt", self.crew("b", "claim", "x.txt", ok=False))
+        self.assertIn("stale: x.txt", self.crew("b", "claim", "x.txt", ok=False))  # retrying does not get round it
+        self.assertIn("held by b", self.crew("a", "claim", "x.txt", ok=False))
+        self.crew("b", "sync")
+        self.crew("b", "claim", "x.txt")
+
+    def test_stale_copy_noticed_after_a_landing_without_a_claim(self):
+        self.crew("b", "claim", "z.txt")  # b now has a cached view
+        self.write("a", "x.txt", "new\n")
+        self.crew("a", "land", "change x unclaimed")
+        self.assertIn("stale: x.txt", self.crew("b", "claim", "x.txt", ok=False))
+
     def test_waiting_session_wakes(self):
         self.crew("a", "claim", "x.txt")
         waiter = subprocess.Popen([*CREW, "wait", "x.txt", "--timeout", "60"],

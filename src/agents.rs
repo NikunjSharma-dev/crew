@@ -218,7 +218,7 @@ pub fn hook() -> Res<i32> {
                     out["permissionDecision"] = json!("deny");
                     out["permissionDecisionReason"] = json!(why);
                 }
-            } else if e.starts_with("not allowed") {
+            } else if e.starts_with("not allowed") || e.starts_with("stale:") {
                 if kind == "BeforeTool" {
                     result = json!({"decision": "deny", "reason": e});
                 } else {

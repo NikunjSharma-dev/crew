@@ -51,6 +51,9 @@ The signature covers `"crew-board-v1\n" + parent commit id (empty for the first)
 
 With a member list, writers always fetch first.
 
+A fetch reads the main branch in the same connection. After claiming, a writer compares the claimed
+files with main. If main has newer changes, it keeps the claim but must not edit until it has synced.
+
 ## 6. Reading
 1. Ignore an entry whose signature does not verify or whose key is not trusted.
 2. Replay the rest, oldest first. A claim takes a file only if it is free. Only its owner can
@@ -62,7 +65,8 @@ With a member list, writers always fetch first.
 1. Fetch main. Fold the session's work into one commit on top of the common ancestor.
 2. Refuse if it contains a likely secret, a file someone else holds, or a file outside the role.
 3. Rebase on main and push. If main moved, repeat. Never force.
-4. Publish `landed`, which releases the session's claims.
+4. Publish `landed`, which releases the session's claims. It also lists every changed file in a
+   release, claimed or not, so those shards move and others cannot write from an old view.
 
 ## 8. Trust and roles
 - A machine trusts its own key. A person adds others by hand.
@@ -79,7 +83,7 @@ With a member list, writers always fetch first.
 | A deleted or rewritten shard is noticed | The reader had seen it before |
 
 ## 10. Not guaranteed
-- A plain `git push` ignores claims.
+- A plain `git push` ignores claims, and the stale-copy check may not see it until the next fetch.
 - Anyone who can push can delete or flood the board.
 - A program running as you can read your key.
 - Different files that no longer work together are not detected.
