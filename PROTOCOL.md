@@ -1,44 +1,86 @@
-# crew board protocol, version 2
+# crew protocol, version 2
 
-Coordinates many sessions through an ordinary Git remote. No server of its own.
+Lets many coding sessions, on one or more computers, agree on who is editing what.
+It runs over an ordinary Git remote and needs no server of its own.
 
-## Storage
-Sixteen refs, `refs/crew/board/0` to `refs/crew/board/f`. A file belongs to the ref numbered
-`FNV-1a-32(path) mod 16`; `joined` events go to ref 0. A claim counts only in its file's own ref.
-Each update is a new commit with an empty tree, whose parent is the previous update of that ref. The commit message is one JSON entry:
+## 1. Why it exists
+| Problem | Answer |
+|---|---|
+| Two agents edit the same file and one overwrites the other | Claims with a single winner |
+| Sessions cannot see each other until someone commits | A shared board outside branch history |
+| Frequent commits just to stay in sync | One commit per finished task |
+| Anyone could pose as another session | Signed messages |
+| A crashed session blocks a file | Claims expire |
 
-    {"v": 2, "key": "<ed25519 public key, hex>", "sig": "<signature, hex>", "event": "<JSON text>"}
+## 2. Terms
+| Term | Meaning |
+|---|---|
+| Session | One clone or worktree with a name |
+| Key | A machine's ed25519 key; sessions are identified by (key, name) |
+| Board | The shared, append-only record of events |
+| Shard | One of the 16 refs that make up the board |
+| Claim | A time-limited statement: "I am editing this file" |
+| Landing | Putting a finished task on the main branch |
 
-The signature covers the bytes of `"crew-board-v1\n" + parent commit id (empty for the first) + "\n" + event`.
+## 3. Storage
+Sixteen refs, `refs/crew/board/0` to `refs/crew/board/f`. A file belongs to the shard numbered
+`FNV-1a-32(path) mod 16`; `joined` events go to shard 0. A claim counts only in its file's shard.
 
-## Events
+Each update is a commit with an empty tree whose parent is the previous update of that shard.
+The commit message is one entry:
 
-    {"type": "claimed",  "session": "a", "files": ["src/x.rs"], "text": "task", "time": 1700000000}
-    {"type": "released", "session": "a", "files": [...], "text": "...", "time": ...}
-    {"type": "landed",   "session": "a", "files": [...], "changed": [...], "commit": "abc", ...}
-    {"type": "joined",   "session": "a", "text": "task", "time": ...}
+    {"v": 2, "key": "<public key, hex>", "sig": "<signature, hex>", "event": "<JSON text>"}
 
-`landed` releases the listed `files` and reports the commit.
+The signature covers `"crew-board-v1\n" + parent commit id (empty for the first) + "\n" + event`.
 
-## Writing
-1. Take the refs as last seen, or fetch them all.
-2. Work out the current claims and stop if the change is not allowed. A refusal based on refs
-   that were not just fetched must be checked again after a fetch.
-3. Create one signed commit per affected ref.
-4. Push them together with `--atomic` and a `--force-with-lease` for each. If any ref moved,
-   nothing is written: fetch and go back to step 2. This lets only one session win.
+## 4. Events
+| Type | Meaning | Fields besides `session` and `time` |
+|---|---|---|
+| `joined` | A session started | `text` |
+| `claimed` | Editing these files | `files`, `text` (the task) |
+| `released` | Stopped editing | `files`, `text` |
+| `landed` | Work is on main; releases `files` | `files`, `changed`, `commit`, `text` |
+
+## 5. Writing
+1. Take the shards as last seen, or fetch them all.
+2. Work out the claims. Stop if the change is not allowed. A refusal based on shards that were not
+   just fetched must be checked again after a fetch.
+3. Create one signed commit per affected shard.
+4. Push them together with `--atomic` and a `--force-with-lease` for each. If any shard moved,
+   nothing is written: fetch and go back to step 2.
 
 With a member list, writers always fetch first.
 
-## Reading
-- Ignore an entry whose signature does not verify, or whose key the reader does not trust.
-- Replay the rest from oldest to newest. A claim belongs to (key, session). It takes a file only if
-  the file is free, and only its owner can release it. It expires 30 minutes after its time.
-- Times in the future count as now.
-- If a fetched ref no longer contains the last one seen, stop and ask a person.
-- Treat all text as data: one short line, no control or invisible characters.
+## 6. Reading
+1. Ignore an entry whose signature does not verify or whose key is not trusted.
+2. Replay the rest, oldest first. A claim takes a file only if it is free. Only its owner can
+   release it. It expires 30 minutes after its time; times in the future count as now.
+3. Treat all text as data: one short line, no control or invisible characters.
+4. If a shard no longer contains the last commit seen, stop and ask a person.
 
-## Limits
-- Machines need roughly correct clocks.
-- Only the newest 5000 entries of each ref are read.
-- Anyone who can push can delete a ref or flood it.
+## 7. Landing
+1. Fetch main. Fold the session's work into one commit on top of the common ancestor.
+2. Refuse if it contains a likely secret, a file someone else holds, or a file outside the role.
+3. Rebase on main and push. If main moved, repeat. Never force.
+4. Publish `landed`, which releases the session's claims.
+
+## 8. Trust and roles
+- A machine trusts its own key. A person adds others by hand.
+- Optionally an owner publishes `refs/crew/members`: `{"version", "sig", "members"}`, signed over
+  `"crew-members-v1\n" + version + "\n" + members`. Readers pin the owner's key and refuse a list
+  with a lower version than one already seen.
+- Roles: owner, member (optionally limited to folders), observer (cannot claim).
+
+## 9. Guarantees
+| Guaranteed | Condition |
+|---|---|
+| One holder per file | All writers follow this protocol |
+| A message cannot be forged or edited | The signing key is private |
+| A deleted or rewritten shard is noticed | The reader had seen it before |
+
+## 10. Not guaranteed
+- A plain `git push` ignores claims.
+- Anyone who can push can delete or flood the board.
+- A program running as you can read your key.
+- Different files that no longer work together are not detected.
+- Machines need roughly correct clocks. Only the newest 5000 entries of a shard are read.
