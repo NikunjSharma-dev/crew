@@ -1,0 +1,21 @@
+[package]
+name = "git-crew"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Run several coding agents on one Git repository without collisions"
+
+[[bin]]
+name = "crew"
+path = "src/main.rs"
+
+[dependencies]
+ed25519-dalek = "3"
+getrandom = "0.3"
+regex = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[profile.release]
+lto = true
+strip = true
+overflow-checks = true
