@@ -1,6 +1,7 @@
 # Test report, 13 December 2026
 
-Mac, local Git remote. Nothing was tested against GitHub or between two physical machines.
+Mac. The tables up to "Found while testing" use a local Git remote; GitHub results follow at the end.
+Nothing was tested between two physical machines.
 
 ## Pass criteria from PLAN.md
 | # | Criterion | Result |
@@ -30,3 +31,21 @@ All sessions share one ref, so simultaneous writes queue.
 - The network delay test adds one wait per connection, so real HTTPS will likely be slower.
 
 Reproduce: `python3 tests/stress.py`
+
+## GitHub (private repository, HTTPS, clones on one Mac)
+Tests and dependency audit passed on GitHub Actions, Linux and macOS.
+
+| Action | Median | Max |
+|---|---|---|
+| claim, one session | 3.4 s | 3.9 s |
+| claim already held | 0.1 s | 0.1 s |
+| news | 1.3 s | 1.6 s |
+| 4 sessions, same file (one winner) | 5.3 s | 5.4 s |
+| 4 sessions, own files | 9.1 s | 14.9 s |
+| 8 sessions, same file (one winner) | 5.6 s | 5.8 s |
+| 8 sessions, own files | 16.7 s | 33.0 s |
+| 4 sessions landing at once (claim not included) | 10.3 s | 26.1 s |
+
+Criterion 5 fails clearly against GitHub: the local delay simulation was far too optimistic.
+Each claim opens at least two connections. Ideas, not yet tried: reuse one SSH connection, push
+from the last seen board before fetching, and give each session its own ref to remove queueing.
