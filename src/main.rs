@@ -142,7 +142,7 @@ fn run(repo: &Repo, op: &str, a: &Value) -> Res<Value> {
         "wait" => f.wait(&paths(), a["timeout"].as_u64().unwrap_or(1800)),
         "sync" => f.sync(),
         "land" => f.land(need("message")?),
-        "status" => repo.status(),
+        "status" => f.status(),
         "snap" => repo.snapshot(s("reason").unwrap_or("manual"), false),
         "log" => repo.snapshots().map(Value::from),
         "diff" => repo.diff(s("id"), flag("patch")).map(Value::from),
@@ -172,6 +172,9 @@ fn show(cmd: &str, r: &Value) {
         "next" => {
             let op = r["operation"].as_str().map(|o| format!(", {o} in progress")).unwrap_or_default();
             println!("On {}{op}", r["branch"].as_str().unwrap_or("(no branch)"));
+            if let Some(me) = r["session"].as_str() {
+                println!("You are session {me}.");
+            }
             for key in ["conflicts", "staged", "changed", "new"] {
                 let v = items(&r[key]);
                 if !v.is_empty() {
@@ -219,14 +222,14 @@ fn show(cmd: &str, r: &Value) {
         },
         "news" => {
             let t = tell(r.as_array().map(Vec::as_slice).unwrap_or(&[]));
-            println!("{}", if t.is_empty() { "No news." } else { &t });
+            println!("{}", if t.is_empty() { "No news from other sessions." } else { &t });
         }
         "wait" => {
             println!("{}", tell(r["news"].as_array().map(Vec::as_slice).unwrap_or(&[])));
             println!("{}", if r["ready"] == true { "Ready." } else { "Still waiting (timed out)." });
         }
         "sync" => println!("Up to date at {}.", s(&r["synced"])),
-        "land" => println!("Landed {}: {}", s(&r["commit"]), items(&r["files"]).join(", ")),
+        "land" => println!("Landed {}: {}. Your claims are released.", s(&r["commit"]), items(&r["files"]).join(", ")),
         "tidy" => println!("Removed {} old snapshots.", r["removed"]),
         _ => {}
     }

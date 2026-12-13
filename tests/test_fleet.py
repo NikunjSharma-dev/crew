@@ -69,7 +69,7 @@ class FleetTest(unittest.TestCase):
         self.crew("a", "land", "finish x")
         self.assertEqual(self.sh("hub.git", "git log --format=%s main"), "finish x\nbase\n")
         self.assertIn('landed', self.crew("b", "news"))
-        self.assertEqual(self.crew("b", "news"), "No news.\n")
+        self.assertEqual(self.crew("b", "news"), "No news from other sessions.\n")
         self.write("b", "y.txt", "mine\n")
         self.crew("b", "sync")
         self.assertEqual(self.sh("b", "cat x.txt y.txt"), "two\nmine\n")
@@ -246,6 +246,19 @@ class FleetTest(unittest.TestCase):
         self.write("a", "x.txt", "new\n")
         self.crew("a", "land", "change x unclaimed")
         self.assertIn("stale: x.txt", self.crew("b", "claim", "x.txt", ok=False))
+
+    def test_next_names_the_session_and_suggests_crew_commands(self):
+        self.assertIn("You are session b.", self.crew("b", "next"))
+        self.crew("a", "claim", "x.txt")
+        self.write("b", "x.txt", "mine\n")
+        self.assertIn("others are editing x.txt", self.crew("b", "next"))
+        self.sh("b", "git checkout -q x.txt")
+        self.write("a", "x.txt", "new\n")
+        self.crew("a", "land", "change x")
+        self.assertIn("crew sync", self.crew("b", "next"))
+        self.crew("b", "sync")
+        self.write("b", "y.txt", "mine\n")
+        self.assertIn("crew land", self.crew("b", "next"))
 
     def test_waiting_session_wakes(self):
         self.crew("a", "claim", "x.txt")

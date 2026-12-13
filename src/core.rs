@@ -58,7 +58,7 @@ impl Tmp {
         let mut b = fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
-        b.create(&p).map_err(|e| e.to_string())?; // fails if someone else made it first
+        b.create(&p).map_err(|e| format!("cannot create {}: {e}", p.display()))?; // fails if someone else made it first
         Ok(Tmp(p))
     }
 }

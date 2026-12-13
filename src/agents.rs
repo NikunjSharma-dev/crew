@@ -12,7 +12,7 @@ const MARK: &str = "# crew-guard";
 const INSTRUCTIONS: &str = "<!-- crew:start -->
 ## Working alongside other sessions (crew)
 Other agents may be editing this repository.
-- Run `crew join <your-name>` once per clone or worktree, if `crew board` shows no session.
+- Run `crew join <your-name>` once per clone or worktree, if `crew next` does not name your session.
 - Before editing files: `crew claim <paths>`. If refused, work on something else or run `crew wait <paths>`.
 - Run `crew news` before starting a task, and `crew sync` when others have landed work.
 - When the task is done and tests pass: `crew land \"what you did\"`.
@@ -211,7 +211,8 @@ pub fn hook() -> Res<i32> {
         let names: Vec<String> = paths.iter().filter_map(|p| p.to_str().map(String::from)).collect();
         if let Err(e) = fleet.claim(&names, "") {
             if e.starts_with("busy:") {
-                let why = format!("{e}. Work on something else, or run `crew wait <file>` in the background to be told when it is free, then `crew sync`.");
+                let files: Vec<String> = names.iter().filter_map(|n| fleet.rel(n).ok()).collect();
+                let why = format!("{e}. Work on something else, or run `crew wait {}` in the background to be told when it is free, then `crew sync`.", files.join(" "));
                 if kind == "BeforeTool" {
                     result = json!({"decision": "deny", "reason": why});
                 } else {

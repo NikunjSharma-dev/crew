@@ -337,7 +337,7 @@ impl Fleet<'_> {
         if old.is_empty() {
             Ok(())
         } else {
-            Err(format!("stale: {} changed on {}; run `crew sync` first (the claim is yours)", old.join(", "), self.main_branch()))
+            Err(format!("stale: {} changed on {}; run `crew sync` first (crew has claimed it for you)", old.join(", "), self.main_branch()))
         }
     }
 
@@ -492,6 +492,39 @@ impl Fleet<'_> {
         }
     }
 
+    /// `next` for a joined session: look at the remote first, then suggest crew commands.
+    pub fn status(&self) -> Res<Value> {
+        let Some(me) = self.me() else { return self.r.status() };
+        let fetched = self.fetch(); // still useful offline
+        let mut s = self.r.status()?;
+        s["session"] = json!(me);
+        if self.r.operation().is_some() || !s["conflicts"].as_array().is_some_and(Vec::is_empty) {
+            return Ok(s);
+        }
+        let dirty: Vec<String> = ["staged", "changed", "new"].iter()
+            .flat_map(|k| s[*k].as_array().into_iter().flatten())
+            .filter_map(|p| p.as_str().map(String::from)).collect();
+        let owner = json!(self.owner()?);
+        let claims = self.claims_at(&self.read_tips("crew-tips").unwrap_or_default())?;
+        let held: Vec<&str> = dirty.iter().filter(|p| claims.get(*p).is_some_and(|c| c["owner"] != owner))
+            .map(String::as_str).collect();
+        let range = format!("HEAD..refs/remotes/{REMOTE}/{}", self.main_branch());
+        let count = |r: &str| self.r.g(&["rev-list", "--count", r]).ok().and_then(|n| n.trim().parse::<u64>().ok()).unwrap_or(0);
+        let ahead = count(&format!("refs/remotes/{REMOTE}/{}..HEAD", self.main_branch()));
+        s["next"] = json!(if !held.is_empty() {
+            format!("others are editing {0}: take your changes out of it, or run `crew wait {0}`", held.join(" "))
+        } else if count(&range) > 0 {
+            "get the new work on main: crew sync".to_string()
+        } else if !dirty.is_empty() || ahead > 0 {
+            "when tests pass: crew land \"what you did\"".to_string()
+        } else if fetched.is_err() {
+            "the remote cannot be reached; try again".to_string()
+        } else {
+            "claim files before editing: crew claim <paths>".to_string()
+        });
+        Ok(s)
+    }
+
     pub fn sync(&self) -> Res<Value> {
         if self.r.operation().is_some() {
             return Err("finish the current merge or rebase first".into());
@@ -557,7 +590,9 @@ impl Fleet<'_> {
             return Err(if let Err(e) = role {
                 format!("not landed, {e}")
             } else if !busy.is_empty() {
-                format!("not landed, you changed files others are editing: {}", busy.join(", "))
+                let files: Vec<&str> = busy.iter().filter_map(|b| b.split_once(" (held by ").map(|x| x.0)).collect();
+                format!("not landed, you changed files others are editing: {}. Take those changes out, or wait with \
+                         `crew wait {}`, then run `crew sync` and land again", busy.join(", "), files.join(" "))
             } else if empty {
                 "nothing to land".into()
             } else {
@@ -617,7 +652,7 @@ pub fn tell(events: &[Value]) -> String {
         "landed" => Some(format!("{} landed {} \"{}\" changing {}. Run `crew sync` to get it.",
             s(e, "by"), s(e, "commit"), s(e, "text"), joined(&e["changed"]))),
         "unknown" => Some(format!("Ignored {} board entries signed by keys you have not trusted. A person can review them with `crew who`.", e["count"])),
-        "claimed" => Some(format!("{} is now editing {}.", s(e, "by"), joined(&e["files"]))),
+        "claimed" => Some(format!("{} claimed {}.", s(e, "by"), joined(&e["files"]))),
         "released" if !joined(&e["files"]).is_empty() => Some(format!("{} released {}.", s(e, "by"), joined(&e["files"]))),
         _ => None,
     }).collect::<Vec<_>>().join("\n")

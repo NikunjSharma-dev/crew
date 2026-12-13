@@ -56,7 +56,7 @@ impl Identity {
         let dir = home()?;
         let path = dir.join("key");
         if !path.exists() {
-            fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            fs::create_dir_all(&dir).map_err(|e| format!("cannot use the key folder {}: {e}", dir.display()))?;
             let mut seed = [0u8; 32];
             getrandom::fill(&mut seed).map_err(|e| format!("no random numbers: {e}"))?;
             // write fully to a private file, then link it into place so two sessions agree on one key
