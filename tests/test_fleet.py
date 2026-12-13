@@ -6,6 +6,14 @@ ENV = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
        "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
 
 
+def ref(path):
+    """The board shard for a file: FNV-1a of the path, modulo 16."""
+    h = 0x811c9dc5
+    for b in path.encode():
+        h = ((h ^ b) * 0x01000193) & 0xffffffff
+    return f"refs/crew/board/{h % 16:x}"
+
+
 class FleetTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -74,11 +82,11 @@ class FleetTest(unittest.TestCase):
         self.assertEqual(self.sh("b", "cat x.txt"), "edited by shell\n")
         self.assertEqual(self.sh("hub.git", "git log --format=%s main"), "base\n")
 
-    def push_entry(self, body):
-        """Append anything to the board, as someone with push access could."""
+    def push_entry(self, body, path="x.txt"):
+        """Append anything to a file's shard, as someone with push access could."""
         self.write("seed", ".git/body", body)
-        self.sh("seed", "git fetch -q origin +refs/crew/board:refs/tmp/b && "
-                "git push -q origin $(git commit-tree $(git mktree </dev/null) -p refs/tmp/b -F .git/body):refs/crew/board")
+        self.sh("seed", f"git fetch -q origin +{ref(path)}:refs/tmp/b && "
+                f"git push -q origin $(git commit-tree $(git mktree </dev/null) -p refs/tmp/b -F .git/body):{ref(path)}")
 
     def test_forged_and_broken_entries_are_ignored(self):
         self.crew("a", "claim", "x.txt")
@@ -90,7 +98,7 @@ class FleetTest(unittest.TestCase):
 
     def test_signed_entry_cannot_be_edited_or_replayed(self):
         self.crew("a", "claim", "x.txt")
-        claim = self.sh("hub.git", "git log -1 --format=%B refs/crew/board").strip()
+        claim = self.sh("hub.git", "git log -1 --format=%B " + ref("x.txt")).strip()
         self.crew("a", "release")
         self.push_entry(claim)  # the same signed bytes at a new place
         self.push_entry(claim.replace("x.txt", "y.txt"))
@@ -163,7 +171,7 @@ class FleetTest(unittest.TestCase):
     def test_rewritten_board_is_refused_until_accepted(self):
         self.crew("a", "claim", "x.txt")
         self.crew("b", "news")
-        self.sh("hub.git", "git update-ref -d refs/crew/board")
+        self.sh("hub.git", "git for-each-ref --format='delete %(refname)' refs/crew/board | git update-ref --stdin")
         self.assertIn("rewritten or deleted", self.crew("b", "claim", "x.txt", ok=False))
         self.crew("b", "accept-board")
         self.crew("b", "claim", "x.txt")
@@ -209,6 +217,19 @@ class FleetTest(unittest.TestCase):
         self.assertEqual(tool("read_file", Path=path), {})
         self.assertEqual(tool("run_command", CommandLine="ls"), {})  # silence, never "allow"
         self.assertIn("x.txt", json.dumps(agy("PreInvocation", invocationNum=0)["injectSteps"]))
+
+    def test_claim_spanning_shards_is_all_or_nothing(self):
+        self.assertNotEqual(ref("x.txt"), ref("y.txt"))
+        self.crew("a", "claim", "y.txt")
+        self.assertIn("held by a", self.crew("b", "claim", "x.txt", "y.txt", ok=False))
+        self.assertEqual(sorted(json.loads(self.crew("b", "board", "--json"))["claims"]), ["y.txt"])
+
+    def test_stale_view_cannot_win_and_stale_busy_is_rechecked(self):
+        self.crew("b", "claim", "z.txt")  # b now has a cached view
+        self.crew("a", "claim", "x.txt")
+        self.assertIn("held by a", self.crew("b", "claim", "x.txt", ok=False))
+        self.crew("a", "release")
+        self.crew("b", "claim", "x.txt")
 
     def test_waiting_session_wakes(self):
         self.crew("a", "claim", "x.txt")

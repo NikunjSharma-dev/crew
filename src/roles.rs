@@ -39,6 +39,10 @@ fn message(version: u64, members: &str) -> Vec<u8> {
     format!("crew-members-v1\n{version}\n{members}").into_bytes()
 }
 
+pub fn has_owner(repo: &Repo) -> Res<bool> {
+    Ok(owner(repo)?.is_some())
+}
+
 /// Read the list from the remote, checking the pinned owner's signature and that it is not older.
 fn fetch(repo: &Repo, owner: &str) -> Res<(u64, Map<String, Value>)> {
     let cache = common(repo, "crew-members")?;

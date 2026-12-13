@@ -49,3 +49,19 @@ Tests and dependency audit passed on GitHub Actions, Linux and macOS.
 Criterion 5 fails clearly against GitHub: the local delay simulation was far too optimistic.
 Each claim opens at least two connections. Ideas, not yet tried: reuse one SSH connection, push
 from the last seen board before fetching, and give each session its own ref to remove queueing.
+
+## After the speed fixes (protocol 2)
+Changes: the board is split into 16 refs by file path, writers push from the last board seen before
+fetching, and `land` no longer fetches `main` twice. Same machine and repository, one run.
+
+| Against GitHub (median / max) | Before | After |
+|---|---|---|
+| claim, one session | 3.4 / 3.9 s | 2.2 / 2.5 s |
+| 4 sessions, own files | 9.1 / 14.9 s | 2.4 / 2.6 s |
+| 8 sessions, own files | 16.7 / 33.0 s | 2.9 / 3.3 s |
+| 4 sessions, same file (one winner) | 5.3 / 5.4 s | 4.3 / 4.3 s |
+| 8 sessions, same file (one winner) | 5.6 / 5.8 s | 4.6 / 5.0 s |
+| 4 sessions landing at once | 10.3 / 26.1 s | 12.9 / 15.5 s |
+
+Criterion 5 (under 2 s) still fails against GitHub. Landing still queues on `main`.
+Not done: reusing connections over SSH (no key is set up for this account).

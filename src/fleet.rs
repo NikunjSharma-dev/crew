@@ -2,13 +2,13 @@ use crate::core::{now, split0, strs, Repo, Res};
 use crate::identity::{self, Identity};
 use crate::roles::{self, Access};
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const BOARD: &str = "refs/crew/board";
-const SEEN: &str = "refs/crew-remote/board";
+const BOARD: &str = "refs/crew/board/"; // followed by the shard, 0 to f
+const SEEN: &str = "refs/crew-remote/board/";
 const TTL: u64 = 30 * 60;
 const REMOTE: &str = "origin";
 const WINDOW: &str = "5000"; // newest board entries read when working out claims
@@ -26,6 +26,24 @@ pub fn clean(value: &Value, limit: usize) -> String {
 
 fn list(v: &Value) -> Vec<String> {
     v.as_array().map(|a| a.iter().take(50).map(|x| clean(x, 200)).collect()).unwrap_or_default()
+}
+
+/// Shard to newest commit.
+type Tips = BTreeMap<String, String>;
+
+/// The board is split by file path so sessions on different files rarely collide. Claims on one
+/// file always use one shard, so only one session can win. FNV-1a, so other tools can match it.
+pub fn shard_of(path: &str) -> String {
+    let hash = path.bytes().fold(0x811c_9dc5u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193));
+    format!("{:x}", hash % 16)
+}
+
+fn by_shard(paths: &[String]) -> BTreeMap<String, Vec<String>> {
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for p in paths {
+        out.entry(shard_of(p)).or_default().push(p.clone());
+    }
+    out
 }
 
 /// One verified board entry.
@@ -65,7 +83,7 @@ fn parse_since(body: &str, parent: &str, since: u64) -> Option<Entry> {
 }
 
 /// Work out who holds what. Each signer can add or remove only their own claims.
-fn replay(entries: &[Entry], trusted: &HashMap<String, Access>, mine: &str) -> Map<String, Value> {
+fn replay(entries: &[Entry], trusted: &HashMap<String, Access>, mine: &str, shard: &str) -> Map<String, Value> {
     let t = now();
     let mut claims = Map::new();
     for Entry { key, event } in entries {
@@ -75,6 +93,9 @@ fn replay(entries: &[Entry], trusted: &HashMap<String, Access>, mine: &str) -> M
         let time = event["time"].as_u64().unwrap_or(0).min(t); // nobody can lock a file for longer
         let by = if key == mine { session.to_string() } else { format!("{}/{session}", access.label) };
         for path in event["files"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            if shard_of(path) != shard {
+                continue; // a claim only counts in its file's own shard
+            }
             let path = clean(&json!(path), 400); // shown to people and agents
             let path = path.as_str();
             let free = claims.get(path).is_none_or(|c: &Value| c["owner"] == json!(owner)
@@ -113,21 +134,38 @@ impl Fleet<'_> {
             .unwrap_or_else(|| "main".into())
     }
 
-    fn fetch(&self) -> Res<Option<String>> {
-        let known = self.r.gitdir.join("crew-tip");
-        let old = fs::read_to_string(&known).unwrap_or_default().trim().to_string();
-        let got = self.r.raw(&["fetch", "-q", "--no-tags", "--no-write-fetch-head", REMOTE, &format!("+{BOARD}:{SEEN}")])?;
-        let tip = if got.code == 0 {
-            Some(self.r.g(&["rev-parse", SEEN])?.trim().to_string())
-        } else if self.r.g(&["ls-remote", REMOTE, BOARD])?.trim().is_empty() {
-            None // nothing posted yet
-        } else {
+    fn read_tips(&self, name: &str) -> Option<Tips> {
+        let text = fs::read_to_string(self.r.gitdir.join(name)).ok()?;
+        let tips: Tips = serde_json::from_str::<Map<String, Value>>(&text).ok()?.into_iter()
+            .filter_map(|(k, v)| v.as_str().filter(|s| s.bytes().all(|b| b.is_ascii_hexdigit())).map(|s| (k, s.to_string())))
+            .collect();
+        Some(tips)
+    }
+
+    fn write_tips(&self, name: &str, tips: &Tips) -> Res<()> {
+        fs::write(self.r.gitdir.join(name), json!(tips).to_string()).map_err(|e| e.to_string())
+    }
+
+    /// Read every shard in one connection.
+    fn fetch(&self) -> Res<Tips> {
+        let spec = format!("+{BOARD}*:{SEEN}*");
+        let args = ["fetch", "-q", "--prune", "--no-tags", "--no-write-fetch-head", REMOTE, &spec];
+        let mut got = self.r.raw(&args)?;
+        if got.code != 0 {
+            std::thread::sleep(Duration::from_millis(200)); // another worktree may hold the ref lock
+            got = self.r.raw(&args)?;
+        }
+        if got.code != 0 {
             return Err(format!("cannot read the board: {}", got.stderr));
-        };
+        }
+        let tips: Tips = self.r.g(&["for-each-ref", "--format=%(refname) %(objectname)", SEEN])?.lines()
+            .filter_map(|l| l.split_once(' '))
+            .filter_map(|(name, sha)| Some((name.strip_prefix(SEEN)?.to_string(), sha.to_string())))
+            .collect();
         // Signatures cannot stop someone deleting entries, so notice when history is replaced.
-        if !old.is_empty() {
-            let kept = match &tip {
-                Some(t) => self.r.raw(&["merge-base", "--is-ancestor", &old, t])?.code == 0,
+        for (shard, old) in self.read_tips("crew-tips").unwrap_or_default() {
+            let kept = match tips.get(&shard) {
+                Some(t) => *t == old || self.r.raw(&["merge-base", "--is-ancestor", &old, t])?.code == 0,
                 None => false,
             };
             if !kept {
@@ -135,19 +173,16 @@ impl Fleet<'_> {
                             Find out who did it, then a person can run `crew accept-board`".into());
             }
         }
-        if let Some(t) = &tip {
-            fs::write(&known, t).map_err(|e| e.to_string())?;
-        }
-        Ok(tip)
+        self.write_tips("crew-tips", &tips)?;
+        Ok(tips)
     }
 
     /// Accept the board as it is now, after it was replaced.
     pub fn accept_board(&self) -> Res<Value> {
-        for name in ["crew-tip", "crew-news"] {
+        for name in ["crew-tips", "crew-news"] {
             let _ = fs::remove_file(self.r.gitdir.join(name));
         }
-        let tip = self.fetch()?;
-        Ok(json!({"accepted": tip}))
+        Ok(json!({"accepted": self.fetch()?}))
     }
 
     /// Board entries in `range`, oldest first, keeping only correctly signed ones.
@@ -161,10 +196,17 @@ impl Fleet<'_> {
         Ok(found)
     }
 
-    fn claims_at(&self, tip: &Option<String>) -> Res<Map<String, Value>> {
-        let Some(tip) = tip else { return Ok(Map::new()) };
-        let me = Identity::load()?.public;
-        Ok(replay(&self.entries(tip, now().saturating_sub(TTL))?, &roles::load(self.r)?, &me))
+    fn claims_at(&self, tips: &Tips) -> Res<Map<String, Value>> {
+        let mut claims = Map::new();
+        if tips.is_empty() {
+            return Ok(claims);
+        }
+        let (me, trusted) = (Identity::load()?.public, roles::load(self.r)?);
+        for (shard, tip) in tips {
+            let entries = self.entries(tip, now().saturating_sub(TTL))?;
+            claims.extend(replay(&entries, &trusted, &me, shard));
+        }
+        Ok(claims)
     }
 
     fn claims(&self) -> Res<Map<String, Value>> {
@@ -176,30 +218,65 @@ impl Fleet<'_> {
         Ok(format!("{}/{}", Identity::load()?.public, self.me().unwrap_or_default()))
     }
 
-    /// Append one signed event, checking it against the current claims; retry if another session wrote first.
-    fn post(&self, change: impl Fn(&Map<String, Value>) -> Res<Value>) -> Res<Value> {
+    /// A signed commit holding one event, on top of `parent`.
+    fn entry(&self, id: &Identity, parent: Option<&String>, event: &Value) -> Res<String> {
+        let mut full = event.clone();
+        full["session"] = json!(self.me());
+        full["time"] = json!(now());
+        let text = full.to_string();
+        let sig = id.sign(&identity::message(parent.map_or("", String::as_str), &text));
+        let body = json!({"v": 2, "key": id.public, "sig": sig, "event": text}).to_string();
+        let empty = self.r.run(&["mktree"], &[], Some(b""))?.trim().to_string();
+        let parents: Vec<&str> = parent.into_iter().map(String::as_str).collect();
+        self.r.commit_tree(&empty, &parents, &body)
+    }
+
+    /// Append signed events, one per shard, all or nothing; retry if another session wrote first.
+    /// The first try uses the board as last seen, which saves a round trip when nobody has written.
+    /// A refusal is only final when it is based on a fresh fetch.
+    fn post(&self, plan: impl Fn(&Map<String, Value>) -> Res<Vec<(String, Value)>>) -> Res<Vec<Value>> {
         let id = Identity::load()?;
+        // with a member list, always fetch: a removed member must stop at once
+        let mut cached = if roles::has_owner(self.r)? { None } else { self.read_tips("crew-tips") };
         for attempt in 0..60u64 {
-            let tip = self.fetch()?;
-            let event = change(&self.claims_at(&tip)?)?;
-            let mut full = event.clone();
-            full["session"] = json!(self.me());
-            full["time"] = json!(now());
-            let text = full.to_string();
-            let sig = id.sign(&identity::message(tip.as_deref().unwrap_or(""), &text));
-            let body = json!({"v": 1, "key": id.public, "sig": sig, "event": text}).to_string();
-            let empty = self.r.run(&["mktree"], &[], Some(b""))?.trim().to_string();
-            let parents: Vec<String> = tip.clone().into_iter().collect();
-            let new = self.r.commit_tree(&empty, &strs(&parents), &body)?;
-            let lease = format!("--force-with-lease={BOARD}:{}", tip.as_deref().unwrap_or(""));
-            if self.r.raw(&["push", "-q", "--no-verify", &lease, REMOTE, &format!("{new}:{BOARD}")])?.code == 0 {
-                fs::write(self.r.gitdir.join("crew-tip"), &new).map_err(|e| e.to_string())?;
-                return Ok(event);
+            let (tips, fresh) = match cached.take() {
+                Some(tips) => (tips, false),
+                None => (self.fetch()?, true),
+            };
+            let events = match plan(&self.claims_at(&tips)?) {
+                Ok(events) if !events.is_empty() || fresh => events,
+                Err(e) if fresh => return Err(e),
+                _ => continue,
+            };
+            if events.is_empty() {
+                return Ok(vec![]);
             }
-            let mut noise = [0u8; 2];
-            let _ = getrandom::fill(&mut noise);
-            let ceiling = (100u64 << attempt.min(5)).min(3000);
-            std::thread::sleep(Duration::from_millis(u64::from(u16::from_le_bytes(noise)) % ceiling));
+            let mut args: Vec<String> = ["push", "-q", "--atomic", "--no-verify"].map(String::from).to_vec();
+            let mut specs = vec![];
+            let mut new = vec![];
+            for (shard, event) in &events {
+                let commit = self.entry(&id, tips.get(shard), event)?;
+                args.push(format!("--force-with-lease={BOARD}{shard}:{}", tips.get(shard).map_or("", String::as_str)));
+                specs.push(format!("{commit}:{BOARD}{shard}"));
+                new.push((shard.clone(), commit));
+            }
+            args.push(REMOTE.into());
+            args.extend(specs);
+            if self.r.raw(&strs(&args))?.code == 0 {
+                let mut known = self.read_tips("crew-tips").unwrap_or_default();
+                for (shard, commit) in new {
+                    self.r.g(&["update-ref", &format!("{SEEN}{shard}"), &commit])?;
+                    known.insert(shard, commit);
+                }
+                self.write_tips("crew-tips", &known)?;
+                return Ok(events.into_iter().map(|(_, e)| e).collect());
+            }
+            if fresh {
+                let mut noise = [0u8; 2];
+                let _ = getrandom::fill(&mut noise);
+                let ceiling = (100u64 << attempt.min(5)).min(3000);
+                std::thread::sleep(Duration::from_millis(u64::from(u16::from_le_bytes(noise)) % ceiling));
+            }
         }
         Err("could not update the board; is the remote reachable and writable?".into())
     }
@@ -224,10 +301,10 @@ impl Fleet<'_> {
         let name: String = name.chars()
             .map(|c| if c.is_alphanumeric() || "_.-".contains(c) { c } else { '-' }).take(40).collect();
         fs::write(self.r.gitdir.join("crew-session"), &name).map_err(|e| e.to_string())?;
-        let tip = self.fetch()?.unwrap_or_default();
-        fs::write(self.r.gitdir.join("crew-news"), tip).map_err(|e| e.to_string())?; // read from now
+        let tips = self.fetch()?;
+        self.write_tips("crew-news", &tips)?; // read from now
         let task: String = task.chars().take(200).collect();
-        self.post(|_| Ok(json!({"type": "joined", "text": task})))?;
+        self.post(|_| Ok(vec![("0".into(), json!({"type": "joined", "text": task}))]))?;
         Ok(json!({"session": name}))
     }
 
@@ -250,7 +327,7 @@ impl Fleet<'_> {
         let me = self.owner()?;
         let paths = paths.iter().map(|p| self.rel(p)).collect::<Res<Vec<_>>>()?;
         self.allowed(&paths)?;
-        let known = fs::read_to_string(self.r.gitdir.join("crew-tip")).ok().map(|s| s.trim().to_string());
+        let known = self.read_tips("crew-tips").unwrap_or_default();
         let claims = self.claims_at(&known)?; // nobody can take a claim of ours while it is fresh
         let fresh = |p: &String| claims.get(p).is_some_and(|c| c["owner"] == json!(me) && c["until"].as_u64().unwrap_or(0) > now() + TTL / 2);
         if paths.iter().all(fresh) {
@@ -267,7 +344,9 @@ impl Fleet<'_> {
             if !taken.is_empty() {
                 return Err(format!("busy: {}", taken.join("; ")));
             }
-            Ok(json!({"type": "claimed", "files": paths, "text": short}))
+            Ok(by_shard(&paths).into_iter()
+                .map(|(shard, files)| (shard, json!({"type": "claimed", "files": files, "text": short})))
+                .collect())
         })?;
         Ok(json!({"claimed": paths}))
     }
@@ -275,15 +354,22 @@ impl Fleet<'_> {
     pub fn release(&self, text: &str, extra: Option<Value>) -> Res<Value> {
         self.need_me()?;
         let me = self.owner()?;
-        let event = self.post(|claims| {
+        let events = self.post(|claims| {
             let mine: Vec<String> = claims.iter().filter(|(_, c)| c["owner"] == json!(me)).map(|(p, _)| p.clone()).collect();
-            let mut e = json!({"type": "released", "files": mine, "text": text});
-            if let Some(Value::Object(x)) = &extra {
-                e.as_object_mut().expect("object").extend(x.clone());
+            let mut groups = by_shard(&mine);
+            if groups.is_empty() && extra.is_some() {
+                groups.insert("0".into(), vec![]); // a landing is announced even with no claims
             }
-            Ok(e)
+            Ok(groups.into_iter().enumerate().map(|(i, (shard, files))| {
+                let mut e = json!({"type": "released", "files": files, "text": text});
+                if let (0, Some(Value::Object(x))) = (i, &extra) {
+                    e.as_object_mut().expect("object").extend(x.clone()); // announce once
+                }
+                (shard, e)
+            }).collect())
         })?;
-        Ok(json!({"released": event["files"]}))
+        let released: Vec<Value> = events.iter().flat_map(|e| e["files"].as_array().cloned().unwrap_or_default()).collect();
+        Ok(json!({"released": released}))
     }
 
     pub fn board(&self) -> Res<Value> {
@@ -303,8 +389,8 @@ impl Fleet<'_> {
             out += &format!("{:<9}{}  {key}  {place}\n", a.role, clean(&json!(a.label), 30));
         }
         let mut unknown: HashMap<String, Vec<String>> = HashMap::new();
-        if let Some(tip) = self.fetch()? {
-            for e in self.entries(&tip, 0)?.into_iter().filter(|e| !trusted.contains_key(&e.key)) {
+        for tip in self.fetch()?.values() {
+            for e in self.entries(tip, 0)?.into_iter().filter(|e| !trusted.contains_key(&e.key)) {
                 let names = unknown.entry(e.key).or_default();
                 let name = e.event["session"].as_str().unwrap_or("").to_string();
                 if !names.contains(&name) && names.len() < 5 {
@@ -320,15 +406,22 @@ impl Fleet<'_> {
 
     /// Events from other sessions that this one has not seen.
     pub fn news(&self) -> Res<Vec<Value>> {
-        let Some(tip) = self.fetch()? else { return Ok(vec![]) };
-        let cursor = self.r.gitdir.join("crew-news");
-        let old = fs::read_to_string(&cursor).unwrap_or_default().trim().to_string();
-        if old == tip {
+        let tips = self.fetch()?;
+        let seen = self.read_tips("crew-news").unwrap_or_default();
+        let mut entries = vec![];
+        for (shard, tip) in &tips {
+            let range = match seen.get(shard) {
+                Some(old) if old == tip => continue,
+                Some(old) => format!("{old}..{tip}"),
+                None => tip.clone(),
+            };
+            entries.extend(self.entries(&range, 0)?);
+        }
+        if entries.is_empty() {
             return Ok(vec![]);
         }
-        let range = if old.is_empty() || !old.bytes().all(|b| b.is_ascii_hexdigit()) { tip.clone() } else { format!("{old}..{tip}") };
-        let entries = self.entries(&range, 0)?;
-        fs::write(&cursor, &tip).map_err(|e| e.to_string())?;
+        entries.sort_by_key(|e| e.event["time"].as_u64().unwrap_or(0));
+        self.write_tips("crew-news", &tips)?;
         let (trusted, mine, me) = (roles::load(self.r)?, Identity::load()?.public, self.me().unwrap_or_default());
         let mut unknown = 0;
         let mut events = vec![];
@@ -447,8 +540,10 @@ impl Fleet<'_> {
             });
         }
         self.r.g(&["commit", "-q", "-m", message])?;
-        for _ in 0..10 {
-            self.r.g(&["fetch", "-q", REMOTE, &main])?;
+        for attempt in 0..10 {
+            if attempt > 0 {
+                self.r.g(&["fetch", "-q", REMOTE, &main])?; // main was just fetched for the first try
+            }
             if self.r.raw(&["rebase", "-q", "FETCH_HEAD"])?.code != 0 {
                 self.r.raw(&["rebase", "--abort"])?;
                 return Err(format!("your commit conflicts with new work on {main}; run `crew sync` and resolve"));
