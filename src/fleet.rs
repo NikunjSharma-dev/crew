@@ -390,7 +390,9 @@ impl Fleet<'_> {
             let changes: Vec<_> = going.iter()
                 .map(|(id, l)| (format!("{LOCK}{id}"), l.sha.clone(), String::new())).collect();
             if self.swap(&changes)?.is_ok() {
-                self.pull()?;
+                // we know what we removed, so forget it locally instead of fetching the board again
+                let forget: String = going.iter().map(|(id, _)| format!("delete {SEEN}{id}\n")).collect();
+                let _ = self.r.run(&["update-ref", "--stdin"], &[], Some(forget.as_bytes()));
                 return Ok(going.iter()
                     .map(|(id, l)| l.files.iter().find(|f| lock_id(f) == **id).map_or_else(|| (*id).clone(), |f| clean(&json!(f), 400)))
                     .collect());
