@@ -85,7 +85,7 @@ gate build         cargo build --release
 gate kani          kani_run
 gate regression    regress
 gate state_machine env VERIFY_CASES=16 cargo test --release --test verify_state_machine
-gate adversarial   cargo test --release --test verify_adversarial --test lock_id_agrees
+gate adversarial   cargo test --release --lib --test verify_adversarial --test lock_id_agrees
 gate fuzz          fuzz_run
 gate chaos         python3 tests/verify/chaos.py --agents 16 --seconds 25 --seed 1 --json "$LOGS/chaos.json"
 

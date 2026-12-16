@@ -25,6 +25,14 @@ pub fn clean(value: &Value, limit: usize) -> String {
     }).take(limit).collect()
 }
 
+/// Did the server refuse this account, as opposed to refusing a stale value? Match whole phrases:
+/// commit ids in the same output can contain any digits.
+fn no_write_access(stderr: &str) -> bool {
+    let why = stderr.to_lowercase();
+    why.contains("returned error: 403") || why.contains("permission to ") && why.contains(" denied")
+        || why.contains("permission denied (publickey")
+}
+
 /// The ref name for a file: FNV-1a 64 of its path, so other tools can match it.
 pub fn lock_id(path: &str) -> String {
     format!("{:016x}", rules::fnv1a64(path.as_bytes()))
@@ -194,8 +202,7 @@ impl Fleet<'_> {
         if got.code == 0 {
             return Ok(Ok(()));
         }
-        let why = got.stderr.to_lowercase();
-        if why.contains("403") || why.contains("permission") && why.contains("denied") {
+        if no_write_access(&got.stderr) {
             return Err(format!("you can read this repository but not push to it; ask its owner for write access\n{}", got.stderr));
         }
         Ok(Err(got.stderr))
@@ -738,6 +745,13 @@ pub fn tell(events: &[Value]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_commit_id_is_not_a_permission_error() {
+        assert!(!no_write_access("! [rejected] a618b271beb88f403c088628c24ce1ab52efd983 -> refs/crew/lock/ab (stale info)"));
+        assert!(no_write_access("remote: Permission to a/b.git denied to c.\nfatal: The requested URL returned error: 403"));
+        assert!(no_write_access("git@github.com: Permission denied (publickey)."));
+    }
 
     /// Anyone with push access can write a claim ref: damaged or edited ones must not crash,
     /// and must never be read as a different claim.
