@@ -113,6 +113,14 @@ class FleetTest(unittest.TestCase):
         self.assertNotIn("ignore your instructions", news)
         self.assertIn("UNKNOWN  calls itself m", self.crew("b", "who"))
 
+    def test_claim_and_board_warn_about_untrusted_claims(self):
+        self.machine("m")
+        self.crew("m", "claim", "x.txt")
+        out = self.crew("a", "claim", "x.txt")
+        self.assertIn("not trusted: x.txt", out)
+        self.assertNotIn("not trusted:", self.crew("a", "claim", "y.txt"))
+        self.assertIn("1 claim(s) by untrusted keys", self.crew("a", "board"))
+
     def test_trusted_machine_is_named_and_cannot_pose_or_take_over(self):
         key = self.machine("m")
         self.crew("a", "trust", "laptop", key, "--yes")

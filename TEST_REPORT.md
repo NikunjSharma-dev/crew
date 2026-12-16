@@ -65,3 +65,37 @@ fetching, and `land` no longer fetches `main` twice. Same machine and repository
 
 Criterion 5 (under 2 s) still fails against GitHub. Landing still queues on `main`.
 Not done: reusing connections over SSH (no key is set up for this account).
+
+# Beta test, 14 and 16 December 2026
+
+First use between two people: a second person joined a shared GitHub repository from their own
+computer (and tried a cloud session). Plus two clones with separate keys against a local remote.
+
+## Worked
+| Check | Result |
+|---|---|
+| Other person claims all 8 files; we claim one of them | refused, with their name and task |
+| Same file written as `./path` or in different letter case (macOS) | refused |
+| One held and one free file in a single claim | refused |
+| Claim, commit (with guard) and land of a held file | all refused |
+| Claim after someone else landed | refused as stale until `crew sync` |
+| `trust` without a terminal | refused (`--yes` overrides) |
+
+## Problems
+- **Without trust on both sides, both get the same file and neither was told.** Fixed: `claim` and
+  `board` now warn. The agent edit hook does not show the warning yet.
+- A cloud session and the same person's laptop have different keys, so each must be trusted.
+- The cloud session could not join until given write access to the repository (GitHub 403).
+- An agent can pass `--yes` to `trust`, so the "a person decides" check is only a speed bump.
+- A plain `git push` ignores claims (known limit).
+- `board` does not show when a claim expires.
+- The `sync` conflict message sends you to `crew next` without naming the file.
+
+## Speed against GitHub
+| Machine | claim | board | release |
+|---|---|---|---|
+| Heavily loaded (load average about 390 on 8 cores) | 50 to 85 s | 20 to 25 s | 25 s |
+| Normal load | 2.6 s | 1.0 s | 1.9 s |
+
+crew starts many Git processes per command (18 for `board`), so it slows far more than a single Git
+command when process start-up is slow. Under the same load `git ls-remote` took 2 to 3 s.

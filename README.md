@@ -7,7 +7,7 @@ agents at once. It works in existing repositories and needs only Git 2.38+.
 - Each finished task becomes one commit, and the other sessions are told.
 - Uncommitted work is snapshotted and can be restored.
 
-Status: early (0.1). Not yet published to PyPI.
+Status: early (0.1). Not yet published.
 
 ## Install
 
@@ -97,7 +97,7 @@ and prints the command that reverses it.
 - `undo` picks the latest differing snapshot. After damage followed by more work, use `crew snaps` and `rewind`.
 - Snapshots are local. Do not use `git push --mirror`, which would upload them, including untracked files.
 - The secret check in `save` is a small pattern list, not a full scanner.
-- Tested on macOS with a local remote. Not yet tried against GitHub or in a live Claude session.
+- Tested on macOS and, in CI, Linux. Results are in [TEST_REPORT.md](TEST_REPORT.md).
 
 ## Signed messages
 
@@ -107,7 +107,8 @@ automatically. To work with another machine or person, run `crew key` there, the
     crew trust laptop <their public key>
 
 and the same the other way round. `crew who` lists trusted and unknown keys. Entries from keys you
-have not trusted are ignored. See [PROTOCOL.md](PROTOCOL.md).
+have not trusted are ignored, so **do this on both sides before relying on claims**: until then
+both can claim the same file. `claim` and `board` warn when this happens. See [PROTOCOL.md](PROTOCOL.md).
 
 ## Tests
 

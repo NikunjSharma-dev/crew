@@ -211,6 +211,34 @@ impl Fleet<'_> {
         Ok(claims)
     }
 
+    /// Files claimed by keys this machine does not trust. Those claims block nothing, so say so,
+    /// or two people who skipped `crew trust` both believe they are protected.
+    fn ignored(&self, tips: &Tips) -> Res<Vec<String>> {
+        let (me, trusted) = (Identity::load()?.public, roles::load(self.r)?);
+        let mut files = vec![];
+        for (shard, tip) in tips {
+            let mut entries = self.entries(tip, now().saturating_sub(TTL))?;
+            entries.retain(|e| !trusted.contains_key(&e.key));
+            let strangers = entries.iter()
+                .map(|e| (e.key.clone(), Access { label: String::new(), role: "member".into(), paths: vec![] }))
+                .collect();
+            files.extend(replay(&entries, &strangers, &me, shard).keys().cloned());
+        }
+        Ok(files)
+    }
+
+    /// The answer to a claim. It names only the caller's own paths, never a stranger's text.
+    fn claimed(&self, paths: &[String]) -> Res<Value> {
+        let ignored = self.ignored(&self.read_tips("crew-tips").unwrap_or_default())?;
+        let both: Vec<&str> = paths.iter().filter(|p| ignored.contains(p)).map(String::as_str).collect();
+        let mut out = json!({"claimed": paths});
+        if !both.is_empty() {
+            out["warning"] = json!(format!("also claimed by a key you have not trusted: {}. Neither side is \
+                                            protected until you both run `crew trust`; see `crew who`", both.join(", ")));
+        }
+        Ok(out)
+    }
+
     fn claims(&self) -> Res<Map<String, Value>> {
         self.claims_at(&self.fetch()?)
     }
@@ -351,7 +379,7 @@ impl Fleet<'_> {
         let fresh = |p: &String| claims.get(p).is_some_and(|c| c["owner"] == json!(me) && c["until"].as_u64().unwrap_or(0) > now() + TTL / 2);
         if paths.iter().all(fresh) {
             self.current(&paths)?;
-            return Ok(json!({"claimed": paths}));
+            return self.claimed(&paths);
         }
         let short: String = task.chars().take(120).collect();
         self.post(|claims| {
@@ -369,7 +397,7 @@ impl Fleet<'_> {
                 .collect())
         })?;
         self.current(&paths)?;
-        Ok(json!({"claimed": paths}))
+        self.claimed(&paths)
     }
 
     /// `changed` are landed files: their shards must move, claimed or not, so that a session
@@ -398,11 +426,17 @@ impl Fleet<'_> {
     }
 
     pub fn board(&self) -> Res<Value> {
-        let mut claims = self.claims()?;
+        let tips = self.fetch()?;
+        let mut claims = self.claims_at(&tips)?;
+        let ignored = self.ignored(&tips)?.len();
         claims.values_mut().for_each(|c| {
             c.as_object_mut().map(|o| o.remove("owner"));
         });
-        Ok(json!({"session": self.me(), "claims": claims}))
+        let mut out = json!({"session": self.me(), "claims": claims});
+        if ignored > 0 {
+            out["warning"] = json!(format!("{ignored} claim(s) by untrusted keys are ignored; see `crew who`"));
+        }
+        Ok(out)
     }
 
     /// Trusted keys, and keys seen on the board that are not trusted.

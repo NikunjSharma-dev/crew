@@ -211,15 +211,25 @@ fn show(cmd: &str, r: &Value) {
         "check" if r["clean"] == true => println!("Merging {} is clean.", s(&r["with"])),
         "check" => println!("Merging {} would conflict in: {}", s(&r["with"]), items(&r["files"]).join(", ")),
         "join" => println!("Joined as {}.", s(&r["session"])),
-        "claim" => println!("Claimed: {}", items(&r["claimed"]).join(", ")),
+        "claim" => {
+            println!("Claimed: {}", items(&r["claimed"]).join(", "));
+            if let Some(w) = r["warning"].as_str() {
+                println!("Warning: {w}");
+            }
+        }
         "release" => {
             let v = items(&r["released"]);
             println!("Released: {}", if v.is_empty() { "nothing".into() } else { v.join(", ") });
         }
-        "board" => match r["claims"].as_object() {
-            Some(c) if !c.is_empty() => c.iter().for_each(|(p, c)| println!("{p}  {}  {}", s(&c["by"]), s(&c["task"]))),
-            _ => println!("No files are claimed."),
-        },
+        "board" => {
+            match r["claims"].as_object() {
+                Some(c) if !c.is_empty() => c.iter().for_each(|(p, c)| println!("{p}  {}  {}", s(&c["by"]), s(&c["task"]))),
+                _ => println!("No files are claimed."),
+            }
+            if let Some(w) = r["warning"].as_str() {
+                println!("Warning: {w}");
+            }
+        }
         "news" => {
             let t = tell(r.as_array().map(Vec::as_slice).unwrap_or(&[]));
             println!("{}", if t.is_empty() { "No news from other sessions." } else { &t });
