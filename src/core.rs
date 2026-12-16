@@ -74,7 +74,36 @@ pub struct Repo {
 }
 
 impl Repo {
+    /// Find the repository by looking for `.git`, which saves starting Git on every command.
+    /// Returns None for anything unusual, and the caller then asks Git.
+    fn locate(path: &Path) -> Option<Repo> {
+        if ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"].iter().any(|v| std::env::var_os(v).is_some()) {
+            return None;
+        }
+        let start = fs::canonicalize(path).ok()?;
+        for dir in start.ancestors() {
+            let dot = dir.join(".git");
+            let Ok(meta) = fs::symlink_metadata(&dot) else { continue };
+            let gitdir = if meta.is_dir() {
+                dot
+            } else if meta.is_file() {
+                let text = fs::read_to_string(&dot).ok()?;
+                let target = Path::new(text.trim().strip_prefix("gitdir:")?.trim());
+                fs::canonicalize(if target.is_absolute() { target.to_path_buf() } else { dir.join(target) }).ok()?
+            } else {
+                return None;
+            };
+            let sane = gitdir.join("HEAD").is_file() && (gitdir.join("objects").is_dir() || gitdir.join("commondir").is_file());
+            let plain = fs::read_to_string(gitdir.join("config")).map(|c| !c.contains("worktree =")).unwrap_or(true);
+            return (sane && plain).then(|| Repo { root: dir.to_path_buf(), gitdir });
+        }
+        None
+    }
+
     pub fn open(path: &Path) -> Res<Repo> {
+        if let Some(repo) = Repo::locate(path) {
+            return Ok(repo);
+        }
         let no = || "not inside a Git repository".to_string();
         let o = raw(path, &["rev-parse", "--show-toplevel", "--absolute-git-dir"], &[], None).map_err(|_| no())?;
         let s = String::from_utf8(o.stdout).map_err(|_| no())?;
