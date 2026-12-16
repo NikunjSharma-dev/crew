@@ -147,3 +147,11 @@ fn hex16_roundtrip_matches_value() {
     }
     assert_eq!(v, h);
 }
+
+/// The numbers the protocol promises: 15 minutes to live, 5 minutes of clock skew, 20 files at once.
+#[kani::proof]
+fn constants_are_the_spec() {
+    assert!(TTL == 15 * 60);
+    assert!(SKEW == 5 * 60);
+    assert!(MAX_HELD == 20);
+}

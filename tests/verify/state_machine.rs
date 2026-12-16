@@ -31,7 +31,8 @@ fn ops() -> impl Strategy<Value = Vec<Op>> {
     let s = 0..SESSIONS;
     let op = prop_oneof![
         40 => (s.clone(), prop::collection::vec(0..POOL.len(), 1..4)).prop_map(|(s, p)| Op::Claim(s, p)),
-        8 => (s.clone(), 1usize..=30).prop_map(|(s, n)| Op::ClaimMany(s, n)),
+        6 => (s.clone(), 1usize..=30).prop_map(|(s, n)| Op::ClaimMany(s, n)),
+        10 => (s.clone(), 19usize..=22).prop_map(|(s, n)| Op::ClaimMany(s, n)),
         12 => s.clone().prop_map(Op::Release),
         8 => s.clone().prop_map(Op::Renew),
         8 => s.clone().prop_map(Op::Expire),
