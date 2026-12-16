@@ -72,7 +72,13 @@ gate() {
 }
 
 kani_run()  { PATH="$TOOLS:$PATH" cargo kani; }
-fuzz_run()  { PATH="$TOOLS:$PATH"; for t in claim_payload sig_verify; do cargo +nightly fuzz run "$t" -- -max_total_time=10 || return 1; done; }
+fuzz_run()  { # fuzz a throwaway corpus seeded from fuzz/seeds, so the committed files never change
+  PATH="$TOOLS:$PATH"
+  for t in claim_payload sig_verify; do
+    local work="$LOGS/fuzz-corpus/$t"; rm -rf "$work"; mkdir -p "$work"
+    cargo +nightly fuzz run "$t" "$work" "$ROOT/fuzz/seeds/$t" -- -max_total_time=10 || return 1
+  done
+}
 regress()   { python3 tests/test_crew.py && python3 tests/test_fleet.py; }
 
 gate build         cargo build --release

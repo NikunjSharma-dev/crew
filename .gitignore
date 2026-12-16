@@ -3,3 +3,4 @@ __pycache__/
 .claude/settings.local.json
 fuzz/artifacts/
 verify_score.json
+fuzz/corpus/
