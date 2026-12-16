@@ -24,7 +24,7 @@ const OWN: &[(&str, &str)] = &[
     ("agent-hook", "used by coding agents"), ("mcp", "run the MCP server"),
     ("key", "show this machine's public key"), ("trust", "accept messages signed by a key"),
     ("untrust", "stop accepting a key"), ("who", "list trusted and unknown keys"),
-    ("accept-board", "accept the board after it was replaced"),
+    ("break", "remove someone else's claim (a person only)"), ("guard-push", "used by the pre-push hook"),
     ("owner", "set who manages members"), ("member", "add or remove a member"),
 ];
 const RISKY: &[&str] = &["reset", "checkout", "restore", "switch", "clean", "rebase", "merge", "pull", "stash", "rm",
@@ -80,11 +80,10 @@ fn parse(argv: &[String]) -> Res<Args> {
             match name {
                 "--" => literal = true,
                 "--json" => opts["json"] = json!(true),
-                "--yes" if allowed(&["trust", "owner"]) => opts["yes"] = json!(true),
                 "-p" | "--patch" if allowed(&["changes"]) => opts["patch"] = json!(true),
                 "--files-only" if allowed(&["rewind", "undo"]) => opts["files_only"] = json!(true),
                 "--allow-secrets" if allowed(&["save"]) => opts["allow_secrets"] = json!(true),
-                "--task" | "--timeout" | "--keep" | "--role" | "--paths" if allowed(match name { "--task" => &["join", "claim"], "--timeout" => &["wait"], "--keep" => &["tidy"], _ => &["member"] }) => {
+                "--task" | "--timeout" | "--keep" | "--role" | "--paths" if allowed(match name { "--task" => &["claim"], "--timeout" => &["wait"], "--keep" => &["tidy"], _ => &["member"] }) => {
                     let v = match inline {
                         Some(v) => v.to_string(),
                         None => {
@@ -105,7 +104,7 @@ fn parse(argv: &[String]) -> Res<Args> {
         "trust" => (2, 2),
         "owner" => (0, 1),
         "member" => (2, 3),
-        "claim" => (1, usize::MAX),
+        "claim" | "break" => (1, usize::MAX),
         "wait" | "setup" => (0, usize::MAX),
         _ => (0, 0),
     };
@@ -125,7 +124,7 @@ fn run(repo: &Repo, op: &str, a: &Value) -> Res<Value> {
         a["paths"].as_array().map(|v| v.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default()
     };
     match op {
-        "join" => f.join(s("name"), s("task").unwrap_or("")),
+        "join" => f.join(s("name")),
         "claim" => {
             let mut p = paths();
             if a["repo"].is_string() {
@@ -136,7 +135,8 @@ fn run(repo: &Repo, op: &str, a: &Value) -> Res<Value> {
             }
             f.claim(&p, s("task").unwrap_or(""))
         }
-        "release" => f.release("released", None, &[]),
+        "release" => f.release(),
+        "break" => f.break_claims(&paths()),
         "board" => f.board(),
         "news" => f.news().map(Value::from),
         "wait" => f.wait(&paths(), a["timeout"].as_u64().unwrap_or(1800)),
@@ -210,20 +210,23 @@ fn show(cmd: &str, r: &Value) {
         "save" => println!("Committed {} on {}.", s(&r["commit"]), s(&r["branch"])),
         "check" if r["clean"] == true => println!("Merging {} is clean.", s(&r["with"])),
         "check" => println!("Merging {} would conflict in: {}", s(&r["with"]), items(&r["files"]).join(", ")),
-        "join" => println!("Joined as {}.", s(&r["session"])),
-        "claim" => {
-            println!("Claimed: {}", items(&r["claimed"]).join(", "));
+        "join" => {
+            println!("Joined as {}.", s(&r["session"]));
             if let Some(w) = r["warning"].as_str() {
                 println!("Warning: {w}");
             }
         }
-        "release" => {
+        "claim" => println!("Claimed: {}", items(&r["claimed"]).join(", ")),
+        "release" | "break" => {
             let v = items(&r["released"]);
             println!("Released: {}", if v.is_empty() { "nothing".into() } else { v.join(", ") });
         }
         "board" => {
             match r["claims"].as_object() {
-                Some(c) if !c.is_empty() => c.iter().for_each(|(p, c)| println!("{p}  {}  {}", s(&c["by"]), s(&c["task"]))),
+                Some(c) if !c.is_empty() => c.iter().for_each(|(p, c)| {
+                    let left = c["minutes_left"].as_u64().map(|m| format!("{m}m left")).unwrap_or_else(|| "no expiry".into());
+                    println!("{p}  {}  {left}  {}", s(&c["by"]), s(&c["task"]));
+                }),
                 _ => println!("No files are claimed."),
             }
             if let Some(w) = r["warning"].as_str() {
@@ -262,7 +265,7 @@ fn tools() -> Value {
         tool("restore", "Restore files to a snapshot. The current state is backed up first.", json!({"id": st, "files_only": b}), &["id"]),
         tool("save", "Stage everything and commit, refusing likely secrets.", json!({"message": st}), &["message"]),
         tool("check", "Predict merge conflicts with a branch without changing anything.", json!({"branch": st}), &["branch"]),
-        tool("join", "Register this worktree as a session.", json!({"name": st, "task": st}), &[]),
+        tool("join", "Register this worktree as a session.", json!({"name": st}), &[]),
         tool("claim", "Claim files before editing them.", json!({"paths": l, "task": st}), &["paths"]),
         tool("board", "Which session holds which files.", json!({}), &[]),
         tool("news", "What other sessions did since you last looked.", json!({}), &[]),
@@ -327,7 +330,7 @@ fn cli(a: Args) -> Res<i32> {
             return Ok(0);
         }
         "trust" => {
-            identity::trust(&here()?, &a.pos[0], &a.pos[1], a.opts["yes"] == true)?;
+            identity::trust(&here()?, &a.pos[0], &a.pos[1])?;
             println!("Trusted {}.", a.pos[0]);
             return Ok(0);
         }
@@ -337,7 +340,7 @@ fn cli(a: Args) -> Res<i32> {
             return Ok(0);
         }
         "owner" => {
-            let key = roles::set_owner(&here()?, a.pos.first().map(String::as_str), a.opts["yes"] == true)?;
+            let key = roles::set_owner(&here()?, a.pos.first().map(String::as_str))?;
             println!("Owner set. Others run:  crew owner {key}");
             return Ok(0);
         }
@@ -356,10 +359,10 @@ fn cli(a: Args) -> Res<i32> {
             print!("{}", Fleet { r: &here()? }.who()?);
             return Ok(0);
         }
-        "accept-board" => {
-            Fleet { r: &here()? }.accept_board()?;
-            println!("Accepted the current board.");
-            return Ok(0);
+        "guard-push" => {
+            let mut lines = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut lines).map_err(|e| e.to_string())?;
+            return Fleet { r: &here()? }.guard_push(&lines);
         }
         _ => {}
     }

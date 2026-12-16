@@ -193,8 +193,7 @@ Ordinary Git remote, no new server. State lives in hidden refs, outside branch h
 6. **Release:** delete claims. Expired claims of a dead session can be taken over, again by
    compare-and-swap.
 
-**As built:** claims and updates live together in one ref, `refs/crew/board`, updated by
-compare-and-swap, instead of one ref per file. Shared work-in-progress snapshots (step 3) and
+**As built (protocol 3):** one ref per claimed file, updated by compare-and-swap. Shared work-in-progress snapshots (step 3) and
 overlap warnings (step 4) are not built yet.
 
 ### 11.2 Tested

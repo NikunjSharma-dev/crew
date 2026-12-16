@@ -1,6 +1,6 @@
 [package]
 name = "git-crew"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 description = "Run several coding agents on one Git repository without collisions"

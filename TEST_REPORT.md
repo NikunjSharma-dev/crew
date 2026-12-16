@@ -99,3 +99,22 @@ computer (and tried a cloud session). Plus two clones with separate keys against
 
 crew starts many Git processes per command (18 for `board`), so it slows far more than a single Git
 command when process start-up is slow. Under the same load `git ls-remote` took 2 to 3 s.
+
+## Protocol 3, 16 December 2026
+
+Local remote, one Mac. Changes are described in [PROTOCOL.md](PROTOCOL.md).
+
+| Git processes started by crew | 0.1 | 0.2 |
+|---|---|---|
+| claim | 21 | 8 |
+| board | 12 | 3 |
+| release | 10 | 6 |
+
+| Stress, median | 0.2 |
+|---|---|
+| 32 sessions, same file (one winner) | 1.1 s |
+| 32 sessions, own files | 2.3 s (version 2 in the first table: 7.7 s) |
+| 8 sessions, 96 attempts | 37 landed, nothing lost or doubled |
+| 40 operations, 27 killed midway | no work lost, no stale lock files |
+
+46 tests pass. Not yet tried between two people, or timed against GitHub or on a loaded machine.

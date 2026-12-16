@@ -26,11 +26,6 @@ fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
     Some(out)
 }
 
-/// What gets signed. The parent ties an entry to its place in the board's history.
-pub fn message(parent: &str, event: &str) -> Vec<u8> {
-    format!("crew-board-v1\n{parent}\n{event}").into_bytes()
-}
-
 pub fn verify(public: &str, message: &[u8], signature: &str) -> bool {
     let (Some(k), Some(s)) = (unhex::<32>(public), unhex::<64>(signature)) else { return false };
     VerifyingKey::from_bytes(&k).is_ok_and(|k| k.verify_strict(message, &Signature::from_bytes(&s)).is_ok())
@@ -86,7 +81,7 @@ impl Identity {
 
 /// Kept inside .git, so nothing committed to the repository can add a key.
 fn file(repo: &Repo) -> Res<PathBuf> {
-    Ok(repo.root.join(repo.g(&["rev-parse", "--git-common-dir"])?.trim()).join("crew-trusted"))
+    Ok(repo.common().join("crew-trusted"))
 }
 
 /// Keys a person accepted locally: public key to label.
@@ -105,27 +100,29 @@ pub fn check(label: &str, key: &str) -> Res<()> {
     Ok(())
 }
 
-/// Ask a person before accepting a key.
-pub fn confirm(key: &str, question: &str, yes: bool) -> Res<()> {
-    if unhex::<32>(key).is_none() {
-        return Err("that is not a crew public key (64 hex characters)".into());
-    }
-    if yes {
-        return Ok(());
-    }
+/// Ask a person. There is no flag to skip this, and agent hooks refuse the commands that ask.
+pub fn ask(question: &str) -> Res<()> {
     if !std::io::stdin().is_terminal() {
-        return Err("trusting a key is for a person to decide; run this yourself in a terminal".into());
+        return Err("this is for a person to decide; run it yourself in a terminal".into());
     }
     print!("{question} [y/N] ");
     std::io::stdout().flush().map_err(|e| e.to_string())?;
     let mut answer = String::new();
     std::io::stdin().lock().read_line(&mut answer).map_err(|e| e.to_string())?;
-    if answer.trim().eq_ignore_ascii_case("y") { Ok(()) } else { Err("not trusted".into()) }
+    if answer.trim().eq_ignore_ascii_case("y") { Ok(()) } else { Err("not confirmed".into()) }
 }
 
-pub fn trust(repo: &Repo, label: &str, key: &str, yes: bool) -> Res<()> {
+/// Ask a person before accepting a key.
+pub fn confirm(key: &str, question: &str) -> Res<()> {
+    if unhex::<32>(key).is_none() {
+        return Err("that is not a crew public key (64 hex characters)".into());
+    }
+    ask(question)
+}
+
+pub fn trust(repo: &Repo, label: &str, key: &str) -> Res<()> {
     check(label, key)?;
-    confirm(key, &format!("Trust '{label}'? Its sessions will be able to block files and message your agents."), yes)?;
+    confirm(key, &format!("Trust '{label}'? Its names and task text will be shown to your agents."))?;
     let path = file(repo)?;
     let mut lines: Vec<String> = fs::read_to_string(&path).unwrap_or_default().lines()
         .filter(|l| !l.starts_with(key) && l.split_once(' ').map(|x| x.1) != Some(label)).map(String::from).collect();

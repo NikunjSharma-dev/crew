@@ -1,4 +1,4 @@
-# crew protocol, version 2
+# crew protocol, version 3
 
 Lets many coding sessions, on one or more computers, agree on who is editing what.
 It runs over an ordinary Git remote and needs no server of its own.
@@ -7,9 +7,9 @@ It runs over an ordinary Git remote and needs no server of its own.
 | Problem | Answer |
 |---|---|
 | Two agents edit the same file and one overwrites the other | Claims with a single winner |
-| Sessions cannot see each other until someone commits | A shared board outside branch history |
+| Sessions cannot see each other until someone commits | Claims outside branch history |
 | Frequent commits just to stay in sync | One commit per finished task |
-| Anyone could pose as another session | Signed messages |
+| Anyone could pose as another session | Signed claims |
 | A crashed session blocks a file | Claims expire |
 
 ## 2. Terms
@@ -17,74 +17,80 @@ It runs over an ordinary Git remote and needs no server of its own.
 |---|---|
 | Session | One clone or worktree with a name |
 | Key | A machine's ed25519 key; sessions are identified by (key, name) |
-| Board | The shared, append-only record of events |
-| Shard | One of the 16 refs that make up the board |
-| Claim | A time-limited statement: "I am editing this file" |
+| Claim | A time-limited statement: "I am editing these files" |
+| Board | All claim refs together |
 | Landing | Putting a finished task on the main branch |
 
 ## 3. Storage
-Sixteen refs, `refs/crew/board/0` to `refs/crew/board/f`. A file belongs to the shard numbered
-`FNV-1a-32(path) mod 16`; `joined` events go to shard 0. A claim counts only in its file's shard.
+One ref per claimed file: `refs/crew/lock/<FNV-1a-64 of the path, 16 hex digits>`.
+There is no history and nothing to replay. A ref exists only while its file is claimed
+(or until someone replaces an expired claim).
 
-Each update is a commit with an empty tree whose parent is the previous update of that shard.
-The commit message is one entry:
+The ref points to a commit with the empty tree and no parent. One commit may serve several refs.
+Its message is:
 
-    {"v": 2, "key": "<public key, hex>", "sig": "<signature, hex>", "event": "<JSON text>"}
+    {"v": 3, "key": "<public key, hex>", "sig": "<signature, hex>", "event": "<JSON text>"}
 
-The signature covers `"crew-board-v1\n" + parent commit id (empty for the first) + "\n" + event`.
+The event is `{"session", "time", "until", "task", "files"}`. The signature covers
+`"crew-lock-v3\n" + event`.
 
-## 4. Events
-| Type | Meaning | Fields besides `session` and `time` |
-|---|---|---|
-| `joined` | A session started | `text` |
-| `claimed` | Editing these files | `files`, `text` (the task) |
-| `released` | Stopped editing | `files`, `text` |
-| `landed` | Work is on main; releases `files` | `files`, `changed`, `commit`, `text` |
+## 4. Reading a claim
+| Case | Result |
+|---|---|
+| Bad signature, unreadable, time over 5 minutes ahead, or ref name matches none of `files` | Damaged: **blocks** until a person breaks it |
+| `until` (capped at `time` + 15 minutes) has passed | Free |
+| Signed by a key that is not trusted, no member list | **Blocks**. Its name and task are never shown |
+| Signed by a key missing from the owner's member list | Free |
+| Otherwise | Held by that session |
+
+Trust therefore decides what is shown, not who is protected.
 
 ## 5. Writing
-1. Take the shards as last seen, or fetch them all.
-2. Work out the claims. Stop if the change is not allowed. A refusal based on shards that were not
-   just fetched must be checked again after a fetch.
-3. Create one signed commit per affected shard.
-4. Push them together with `--atomic` and a `--force-with-lease` for each. If any shard moved,
-   nothing is written: fetch and go back to step 2.
+Claiming, renewing, breaking and releasing are one `git push --atomic` with a
+`--force-with-lease=<ref>:<value expected>` for each file (empty: the ref must not exist).
+The server picks one winner, and several files are claimed all together or not at all.
 
-With a member list, writers always fetch first.
+The first try uses the board as last seen. A refusal is only final after a fresh fetch.
+After claiming, a writer fetches again and compares the files with main; if main has newer
+changes it keeps the claim but must not edit until it has synced.
 
-A fetch reads the main branch in the same connection. After claiming, a writer compares the claimed
-files with main. If main has newer changes, it keeps the claim but must not edit until it has synced.
+A session holds at most 20 files through `claim`. It renews claims that have under half their
+time left while it is working.
 
-## 6. Reading
-1. Ignore an entry whose signature does not verify or whose key is not trusted.
-2. Replay the rest, oldest first. A claim takes a file only if it is free. Only its owner can
-   release it. It expires 30 minutes after its time; times in the future count as now.
-3. Treat all text as data: one short line, no control or invisible characters.
-4. If a shard no longer contains the last commit seen, stop and ask a person.
+## 6. Landing
+1. Fetch. Fold the session's work into one commit on top of the common ancestor.
+2. Refuse likely secrets and files outside the role.
+3. Claim every changed file (no limit). Refuse if another session holds any of them.
+4. Rebase on main, then push **main and the removal of the session's claims in one atomic push**,
+   each with a lease. If main moved, repeat. If a claim of ours is gone, stop. Never force main.
 
-## 7. Landing
-1. Fetch main. Fold the session's work into one commit on top of the common ancestor.
-2. Refuse if it contains a likely secret, a file someone else holds, or a file outside the role.
-3. Rebase on main and push. If main moved, repeat. Never force.
-4. Publish `landed`, which releases the session's claims. It also lists every changed file in a
-   release, claimed or not, so those shards move and others cannot write from an old view.
+The commit message ends with `Crew-Signed: <key> <session> <signature>`, over
+`"crew-land-v3\n" + session + "\n" + subject`. News shows a commit's text only if a trusted key
+signed it; other commits appear as a hash and file names.
 
-## 8. Trust and roles
-- A machine trusts its own key. A person adds others by hand.
+## 7. Trust and roles
+- A machine trusts its own key. A person may add others, to see their names and task text.
 - Optionally an owner publishes `refs/crew/members`: `{"version", "sig", "members"}`, signed over
   `"crew-members-v1\n" + version + "\n" + members`. Readers pin the owner's key and refuse a list
   with a lower version than one already seen.
 - Roles: owner, member (optionally limited to folders), observer (cannot claim).
+- Commands that change trust, or break a claim, ask at a terminal. With an owner, only the owner
+  can break a claim. Agent hooks refuse to run these commands.
+
+## 8. Checks in Git
+`crew setup` installs `pre-commit` and `pre-push` hooks that refuse files others hold.
 
 ## 9. Guarantees
 | Guaranteed | Condition |
 |---|---|
 | One holder per file | All writers follow this protocol |
-| A message cannot be forged or edited | The signing key is private |
-| A deleted or rewritten shard is noticed | The reader had seen it before |
+| A claim cannot be forged, edited or moved to another file | The signing key is private |
 
 ## 10. Not guaranteed
-- A plain `git push` ignores claims, and the stale-copy check may not see it until the next fetch.
-- Anyone who can push can delete or flood the board.
-- A program running as you can read your key.
+- `--no-verify`, or a clone without the hooks, ignores claims. Only the Git host can truly refuse.
+- Anyone who can push can delete or replace claim refs, and crew cannot tell that from a release.
+  Version 2 noticed a rewritten board; version 3 gives that up to drop the history.
+- A removed claim can be put back by anyone with push access until it expires.
+- A program running as you can read your key, edit the trust list or fake a terminal.
 - Different files that no longer work together are not detected.
-- Machines need roughly correct clocks. Only the newest 5000 entries of a shard are read.
+- Version 2 and version 3 do not see each other's claims.

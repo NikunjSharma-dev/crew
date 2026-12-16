@@ -94,10 +94,21 @@ fn guard(repo: &Repo) -> Res<String> {
     if !old.is_empty() && !old.contains(MARK) {
         return Ok(format!("Kept your existing {}; add this line to it: crew guard", path.display()));
     }
-    write(&path, &format!("#!/bin/sh\n{MARK}\nexec {} guard\n", launcher()?))?;
+    install(&path, "guard")?;
+    let push = git_path(repo, "hooks/pre-push")?;
+    let old = fs::read_to_string(&push).unwrap_or_default();
+    if !old.is_empty() && !old.contains(MARK) {
+        return Ok(format!("Commit guard installed. Kept your existing {}; add `crew guard-push` to it.", push.display()));
+    }
+    install(&push, "guard-push")?;
+    Ok("Commit and push guards installed.".into())
+}
+
+fn install(path: &Path, command: &str) -> Res<()> {
+    write(path, &format!("#!/bin/sh\n{MARK}\nexec {} {command}\n", launcher()?))?;
     #[cfg(unix)]
-    fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).map_err(|e| e.to_string())?;
-    Ok("Commit guard installed.".into())
+    fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 pub fn setup(repo: &Repo, names: &[String]) -> Res<String> {
@@ -174,6 +185,20 @@ fn to_agy(result: &Value) -> Value {
     }
 }
 
+/// Commands that change whom crew believes, or take another session's claim.
+fn person_only(command: &str) -> bool {
+    Regex::new(r#"\bcrew(\.exe)?['"]?\s+(trust|untrust|owner|member|break)\b"#).is_ok_and(|re| re.is_match(command))
+}
+
+fn deny(kind: &str, agy: bool, why: &str) {
+    let result = if kind == "BeforeTool" || agy {
+        json!({"decision": "deny", "reason": why})
+    } else {
+        json!({"hookSpecificOutput": {"hookEventName": kind, "permissionDecision": "deny", "permissionDecisionReason": why}})
+    };
+    println!("{result}");
+}
+
 /// Snapshot before tools; in a joined session also claim files and report.
 pub fn hook() -> Res<i32> {
     let mut text = String::new();
@@ -202,6 +227,10 @@ pub fn hook() -> Res<i32> {
             .map_err(|e| format!("snapshot failed: {e}"))?;
     }
     let fleet = Fleet { r: &repo };
+    if before && inp["command"].as_str().is_some_and(person_only) {
+        deny(&kind, agy, "crew: trusting keys, owners, members and breaking claims are for a person to do, not an agent");
+        return Ok(0);
+    }
     if fleet.me().is_none() {
         return Ok(0);
     }
@@ -210,26 +239,26 @@ pub fn hook() -> Res<i32> {
     if before && !paths.is_empty() {
         let names: Vec<String> = paths.iter().filter_map(|p| p.to_str().map(String::from)).collect();
         if let Err(e) = fleet.claim(&names, "") {
-            if e.starts_with("busy:") {
+            let why = if e.starts_with("busy:") {
                 let files: Vec<String> = names.iter().filter_map(|n| fleet.rel(n).ok()).collect();
-                let why = format!("{e}. Work on something else, or run `crew wait {}` in the background to be told when it is free, then `crew sync`.", files.join(" "));
+                Some(format!("{e}. Work on something else, or run `crew wait {}` in the background to be told when it is free, then `crew sync`.", files.join(" ")))
+            } else {
+                ["not allowed", "stale:", "too many:"].iter().any(|p| e.starts_with(p)).then(|| e.clone())
+            };
+            if let Some(why) = why {
                 if kind == "BeforeTool" {
                     result = json!({"decision": "deny", "reason": why});
                 } else {
                     out["permissionDecision"] = json!("deny");
                     out["permissionDecisionReason"] = json!(why);
                 }
-            } else if e.starts_with("not allowed") || e.starts_with("stale:") {
-                if kind == "BeforeTool" {
-                    result = json!({"decision": "deny", "reason": e});
-                } else {
-                    out["permissionDecision"] = json!("deny");
-                    out["permissionDecisionReason"] = json!(e);
-                }
             } else if !e.contains("outside") {
                 return Err(offline(e));
             }
         }
+    }
+    if before && paths.is_empty() {
+        let _ = fleet.renew(); // a long run of commands must not lose the session's claims
     }
     // Gemini takes added context only on the prompt event; reading news elsewhere would lose it.
     if kind != "BeforeTool" && !(agy && before) {

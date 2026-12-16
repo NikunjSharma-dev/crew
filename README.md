@@ -7,7 +7,7 @@ agents at once. It works in existing repositories and needs only Git 2.38+.
 - Each finished task becomes one commit, and the other sessions are told.
 - Uncommitted work is snapshotted and can be restored.
 
-Status: early (0.1). Not yet published.
+Status: early (0.2, protocol 3). Not yet published. Everyone on a repository needs the same protocol\nversion: 0.1 and 0.2 do not see each other's claims.
 
 ## Install
 
@@ -80,7 +80,13 @@ gets them at its next tool call (at most every 15 seconds) or prompt. An idle on
 unless it has `crew wait` running in the background.
 
 `land` pushes directly to the main branch, so it will not work where `main` requires pull requests.
-Run your tests before landing. Claims expire after 30 minutes without renewal.
+Run your tests before landing.
+
+| Limit | Value |
+|---|---|
+| A claim lasts | 15 minutes, renewed while the session is working |
+| Files one session may claim | 20 |
+| Removing another session's claim | `crew break <files>`, a person only; with an owner, only the owner |
 
 ## How it works
 
@@ -99,16 +105,15 @@ and prints the command that reverses it.
 - The secret check in `save` is a small pattern list, not a full scanner.
 - Tested on macOS and, in CI, Linux. Results are in [TEST_REPORT.md](TEST_REPORT.md).
 
-## Signed messages
+## Keys and trust
 
-Each machine has a signing key in `~/.config/crew/key`. Sessions on one machine trust each other
-automatically. To work with another machine or person, run `crew key` there, then on yours:
+Claims protect you without any setup: a claim by a key you do not know still blocks, and shows
+only as `untrusted key 1234abcd`. To see the other person's session name and task text, a person
+runs `crew key` on their machine and, on yours:
 
     crew trust laptop <their public key>
 
-and the same the other way round. `crew who` lists trusted and unknown keys. Entries from keys you
-have not trusted are ignored, so **do this on both sides before relying on claims**: until then
-both can claim the same file. `claim` and `board` warn when this happens. See [PROTOCOL.md](PROTOCOL.md).
+`crew who` lists trusted and unknown keys. See [PROTOCOL.md](PROTOCOL.md).
 
 ## Tests
 

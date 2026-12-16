@@ -85,6 +85,14 @@ impl Repo {
         }
     }
 
+    /// The directory shared by all worktrees, found without starting Git.
+    pub fn common(&self) -> PathBuf {
+        match fs::read_to_string(self.gitdir.join("commondir")) {
+            Ok(rel) => self.gitdir.join(rel.trim()),
+            Err(_) => self.gitdir.clone(),
+        }
+    }
+
     pub fn raw(&self, args: &[&str]) -> Res<Out> {
         raw(&self.root, args, &[], None)
     }

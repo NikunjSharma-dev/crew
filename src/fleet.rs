@@ -1,3 +1,5 @@
+//! The shared board, protocol 3. Each claimed file is one ref on the remote, so the Git server
+//! itself picks a single winner. There is no log to replay. See PROTOCOL.md.
 use crate::core::{now, split0, strs, Repo, Res};
 use crate::identity::{self, Identity};
 use crate::roles::{self, Access};
@@ -7,11 +9,12 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const BOARD: &str = "refs/crew/board/"; // followed by the shard, 0 to f
-const SEEN: &str = "refs/crew-remote/board/";
-const TTL: u64 = 30 * 60;
+const LOCK: &str = "refs/crew/lock/"; // followed by the hash of the file's path
+const SEEN: &str = "refs/crew-remote/lock/";
+const TTL: u64 = 15 * 60;
+const SKEW: u64 = 5 * 60; // how wrong another computer's clock may be
+const MAX_HELD: usize = 20;
 const REMOTE: &str = "origin";
-const WINDOW: &str = "5000"; // newest board entries read when working out claims
 
 /// Make text from the shared board safe to print and to show an agent: one short line,
 /// with no control, direction-changing or invisible characters.
@@ -24,95 +27,107 @@ pub fn clean(value: &Value, limit: usize) -> String {
     }).take(limit).collect()
 }
 
-fn list(v: &Value) -> Vec<String> {
-    v.as_array().map(|a| a.iter().take(50).map(|x| clean(x, 200)).collect()).unwrap_or_default()
+/// The ref name for a file: FNV-1a 64 of its path, so other tools can match it.
+pub fn lock_id(path: &str) -> String {
+    let hash = path.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    format!("{hash:016x}")
 }
 
-/// Shard to newest commit.
-type Tips = BTreeMap<String, String>;
-
-/// The board is split by file path so sessions on different files rarely collide. Claims on one
-/// file always use one shard, so only one session can win. FNV-1a, so other tools can match it.
-pub fn shard_of(path: &str) -> String {
-    let hash = path.bytes().fold(0x811c_9dc5u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193));
-    format!("{:x}", hash % 16)
+fn lock_message(event: &str) -> Vec<u8> {
+    format!("crew-lock-v3\n{event}").into_bytes()
 }
 
-fn by_shard(paths: &[String]) -> BTreeMap<String, Vec<String>> {
-    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for p in paths {
-        out.entry(shard_of(p)).or_default().push(p.clone());
-    }
-    out
+fn land_message(session: &str, subject: &str) -> Vec<u8> {
+    format!("crew-land-v3\n{session}\n{subject}").into_bytes()
 }
 
-/// One verified board entry.
-pub struct Entry {
-    pub key: String,
-    pub event: Value,
+/// A claim as read from its ref. `key` is empty if the entry is damaged or badly signed.
+#[derive(Clone, Default)]
+pub struct Lock {
+    sha: String,
+    key: String,
+    session: String,
+    task: String,
+    until: u64,
+    files: Vec<String>,
 }
 
-/// Read one board entry. It counts only if its signature matches its content and its parent,
-/// so it cannot be edited or moved to another place in the history.
-#[cfg(test)]
-pub fn parse_entry(body: &str, parent: &str) -> Option<Entry> {
-    parse_since(body, parent, 0)
-}
-
-fn parse_since(body: &str, parent: &str, since: u64) -> Option<Entry> {
-    let data: Value = serde_json::from_str(body).ok()?;
-    let (key, sig, text) = (data["key"].as_str()?, data["sig"].as_str()?, data["event"].as_str()?);
-    if text.len() > 64 * 1024 {
-        return None;
-    }
-    let e: Value = serde_json::from_str(text).ok()?;
-    if e["time"].as_u64().unwrap_or(0) < since || !identity::verify(key, &identity::message(parent, text), sig) {
-        return None;
-    }
-    let get = |k: &str| e.get(k).cloned().unwrap_or(Value::String(String::new()));
-    let commit: String = clean(&get("commit"), 40).chars().filter(|c| c.is_ascii_hexdigit()).collect();
-    let paths = |v: &Value| -> Vec<String> {
-        v.as_array().map(|a| a.iter().take(5000).filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default()
+fn parse_lock(sha: &str, body: &str, id: &str) -> Lock {
+    let damaged = Lock { sha: sha.into(), until: u64::MAX, ..Lock::default() };
+    let read = || -> Option<Lock> {
+        let data: Value = serde_json::from_str(body).ok()?;
+        let (key, sig, text) = (data["key"].as_str()?, data["sig"].as_str()?, data["event"].as_str()?);
+        if text.len() > 64 * 1024 || !identity::verify(key, &lock_message(text), sig) {
+            return None;
+        }
+        let e: Value = serde_json::from_str(text).ok()?;
+        let time = e["time"].as_u64().filter(|t| *t <= now() + SKEW)?;
+        let files: Vec<String> = e["files"].as_array()?.iter().filter_map(|x| x.as_str().map(String::from)).collect();
+        files.iter().any(|f| lock_id(f) == id).then(|| Lock { sha: sha.into(), key: key.into(),
+            session: clean(&e["session"], 40), task: clean(&e["task"], 120),
+            until: e["until"].as_u64().unwrap_or(0).min(time + TTL), files })
     };
-    Some(Entry {
-        key: key.to_string(),
-        event: json!({"type": clean(&get("type"), 20), "session": clean(&get("session"), 40),
-            "text": clean(&get("text"), 200), "commit": commit, "files": paths(&get("files")),
-            "changed": list(&get("changed")), "time": e["time"].as_u64().unwrap_or(0)}),
-    })
+    read().unwrap_or(damaged)
 }
 
-/// Work out who holds what. Each signer can add or remove only their own claims.
-fn replay(entries: &[Entry], trusted: &HashMap<String, Access>, mine: &str, shard: &str) -> Map<String, Value> {
-    let t = now();
-    let mut claims = Map::new();
-    for Entry { key, event } in entries {
-        let Some(access) = trusted.get(key) else { continue };
-        let session = event["session"].as_str().unwrap_or("");
-        let owner = format!("{key}/{session}");
-        let time = event["time"].as_u64().unwrap_or(0).min(t); // nobody can lock a file for longer
-        let by = if key == mine { session.to_string() } else { format!("{}/{session}", access.label) };
-        for path in event["files"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-            if shard_of(path) != shard {
-                continue; // a claim only counts in its file's own shard
-            }
-            let path = clean(&json!(path), 400); // shown to people and agents
-            let path = path.as_str();
-            let free = claims.get(path).is_none_or(|c: &Value| c["owner"] == json!(owner)
-                || c["until"].as_u64().unwrap_or(0) <= time);
-            match event["type"].as_str() {
-                Some("claimed") if free && time + TTL > t && access.may_claim(path) => {
-                    claims.insert(path.to_string(), json!({"by": by, "owner": owner,
-                        "task": clean(&event["text"], 120), "until": time + TTL}));
-                }
-                Some("released" | "landed") if claims.get(path).is_some_and(|c| c["owner"] == json!(owner)) => {
-                    claims.remove(path);
-                }
-                _ => {}
-            }
+/// Lock id to claim.
+type View = BTreeMap<String, Lock>;
+
+/// Who is asking, and whose names and messages may be shown.
+struct Who {
+    key: String,
+    session: String,
+    known: HashMap<String, Access>,
+    listed: bool, // an owner's member list is in force
+}
+
+impl Who {
+    fn mine(&self, l: &Lock) -> bool {
+        l.key == self.key && l.session == self.session
+    }
+
+    /// Does this claim stop others? Unless a member list says who counts, an unknown key does:
+    /// refusing is safe, ignoring it lets two sessions edit one file.
+    fn counts(&self, l: &Lock, path: &str) -> bool {
+        if l.until <= now() {
+            return false;
+        }
+        match self.known.get(&l.key) {
+            Some(a) => a.may_claim(path),
+            None => l.key.is_empty() || !self.listed,
         }
     }
-    claims
+
+    fn other<'a>(&self, view: &'a View, path: &str) -> Option<&'a Lock> {
+        view.get(&lock_id(path)).filter(|l| self.counts(l, path) && !self.mine(l))
+    }
+
+    /// Never shows a name or text chosen by a key that is not trusted.
+    fn name(&self, l: &Lock) -> String {
+        if l.key.is_empty() {
+            return "a damaged claim".into();
+        }
+        if l.key == self.key {
+            return l.session.clone();
+        }
+        match self.known.get(&l.key) {
+            Some(a) => format!("{}/{}", a.label, l.session),
+            None => format!("untrusted key {}", &l.key[..8]),
+        }
+    }
+
+    fn task<'a>(&self, l: &'a Lock) -> &'a str {
+        if self.known.contains_key(&l.key) { &l.task } else { "" }
+    }
+
+    fn busy(&self, view: &View, paths: &[String]) -> Vec<String> {
+        paths.iter().filter_map(|p| {
+            let l = self.other(view, p)?;
+            let task = self.task(l);
+            let task = if task.is_empty() { String::new() } else { format!(": {task}") };
+            Some(format!("{p} (held by {}{task})", self.name(l)))
+        }).collect()
+    }
 }
 
 pub struct Fleet<'a> {
@@ -128,27 +143,36 @@ impl Fleet<'_> {
         self.me().ok_or_else(|| "this worktree has not joined; run `crew join <name>`".into())
     }
 
+    fn who_am_i(&self) -> Res<Who> {
+        Ok(Who { key: Identity::load()?.public, session: self.me().unwrap_or_default(),
+                 known: roles::load(self.r)?, listed: roles::has_owner(self.r)? })
+    }
+
+    /// Read from a file, not by starting Git: process start-up is what makes a busy machine slow.
     fn main_branch(&self) -> String {
-        self.r.g(&["symbolic-ref", "-q", "--short", &format!("refs/remotes/{REMOTE}/HEAD")]).ok()
-            .and_then(|s| s.trim().split_once('/').map(|x| x.1.to_string()))
+        fs::read_to_string(self.r.common().join(format!("refs/remotes/{REMOTE}/HEAD"))).ok()
+            .and_then(|s| s.trim().strip_prefix(&format!("ref: refs/remotes/{REMOTE}/")).map(String::from))
             .unwrap_or_else(|| "main".into())
     }
 
-    fn read_tips(&self, name: &str) -> Option<Tips> {
-        let text = fs::read_to_string(self.r.gitdir.join(name)).ok()?;
-        let tips: Tips = serde_json::from_str::<Map<String, Value>>(&text).ok()?.into_iter()
-            .filter_map(|(k, v)| v.as_str().filter(|s| s.bytes().all(|b| b.is_ascii_hexdigit())).map(|s| (k, s.to_string())))
-            .collect();
-        Some(tips)
+    fn upstream(&self) -> String {
+        format!("refs/remotes/{REMOTE}/{}", self.main_branch())
     }
 
-    fn write_tips(&self, name: &str, tips: &Tips) -> Res<()> {
-        fs::write(self.r.gitdir.join(name), json!(tips).to_string()).map_err(|e| e.to_string())
+    /// The claims as last fetched.
+    fn view(&self) -> Res<View> {
+        let out = self.r.g(&["for-each-ref", "--format=%(refname)%00%(objectname)%00%(contents)%00%00", SEEN])?;
+        Ok(out.split("\0\0\n").filter_map(|record| {
+            let mut it = record.splitn(3, '\0');
+            let (name, sha, body) = (it.next()?, it.next()?, it.next()?);
+            let id = name.strip_prefix(SEEN)?;
+            Some((id.to_string(), parse_lock(sha, body.trim(), id)))
+        }).collect())
     }
 
-    /// Read every shard, and the main branch, in one connection.
-    fn fetch(&self) -> Res<Tips> {
-        let spec = format!("+{BOARD}*:{SEEN}*");
+    /// Read every claim, and the main branch, in one connection.
+    fn fetch(&self) -> Res<View> {
+        let spec = format!("+{LOCK}*:{SEEN}*");
         let main = self.main_branch(); // the `*` lets this succeed while the remote has no main yet
         let main = format!("+refs/heads/{main}*:refs/remotes/{REMOTE}/{main}*");
         let args = ["fetch", "-q", "--prune", "--no-tags", "--no-write-fetch-head", REMOTE, &spec, &main];
@@ -160,155 +184,75 @@ impl Fleet<'_> {
         if got.code != 0 {
             return Err(format!("cannot read the board: {}", got.stderr));
         }
-        let tips: Tips = self.r.g(&["for-each-ref", "--format=%(refname) %(objectname)", SEEN])?.lines()
-            .filter_map(|l| l.split_once(' '))
-            .filter_map(|(name, sha)| Some((name.strip_prefix(SEEN)?.to_string(), sha.to_string())))
-            .collect();
-        // Signatures cannot stop someone deleting entries, so notice when history is replaced.
-        for (shard, old) in self.read_tips("crew-tips").unwrap_or_default() {
-            let kept = match tips.get(&shard) {
-                Some(t) => *t == old || self.r.raw(&["merge-base", "--is-ancestor", &old, t])?.code == 0,
-                None => false,
-            };
-            if !kept {
-                return Err("the board was rewritten or deleted on the remote, so claims cannot be trusted. \
-                            Find out who did it, then a person can run `crew accept-board`".into());
-            }
+        self.view()
+    }
+
+    /// Change several refs in one push, all or nothing. Each is (ref, value expected, new value).
+    fn swap(&self, changes: &[(String, String, String)]) -> Res<Result<(), String>> {
+        let mut args: Vec<String> = ["push", "-q", "--atomic", "--no-verify"].map(String::from).to_vec();
+        args.extend(changes.iter().map(|(name, old, _)| format!("--force-with-lease={name}:{old}")));
+        args.push(REMOTE.into());
+        args.extend(changes.iter().map(|(name, _, new)| format!("{new}:{name}")));
+        let got = self.r.raw(&strs(&args))?;
+        if got.code == 0 {
+            return Ok(Ok(()));
         }
-        self.write_tips("crew-tips", &tips)?;
-        Ok(tips)
-    }
-
-    /// Accept the board as it is now, after it was replaced.
-    pub fn accept_board(&self) -> Res<Value> {
-        for name in ["crew-tips", "crew-news"] {
-            let _ = fs::remove_file(self.r.gitdir.join(name));
+        let why = got.stderr.to_lowercase();
+        if why.contains("403") || why.contains("permission") && why.contains("denied") {
+            return Err(format!("you can read this repository but not push to it; ask its owner for write access\n{}", got.stderr));
         }
-        Ok(json!({"accepted": self.fetch()?}))
+        Ok(Err(got.stderr))
     }
 
-    /// Board entries in `range`, oldest first, keeping only correctly signed ones.
-    fn entries(&self, range: &str, since: u64) -> Res<Vec<Entry>> {
-        let out = self.r.g(&["log", "-n", WINDOW, "--format=%P%x00%B%x00%x00", range])?;
-        let mut found: Vec<Entry> = out.split("\0\0\n").filter_map(|record| {
-            let (parent, body) = record.split_once('\0')?;
-            parse_since(body.trim(), parent, since)
-        }).collect();
-        found.reverse();
-        Ok(found)
-    }
-
-    fn claims_at(&self, tips: &Tips) -> Res<Map<String, Value>> {
-        let mut claims = Map::new();
-        if tips.is_empty() {
-            return Ok(claims);
-        }
-        let (me, trusted) = (Identity::load()?.public, roles::load(self.r)?);
-        for (shard, tip) in tips {
-            let entries = self.entries(tip, now().saturating_sub(TTL))?;
-            claims.extend(replay(&entries, &trusted, &me, shard));
-        }
-        Ok(claims)
-    }
-
-    /// Files claimed by keys this machine does not trust. Those claims block nothing, so say so,
-    /// or two people who skipped `crew trust` both believe they are protected.
-    fn ignored(&self, tips: &Tips) -> Res<Vec<String>> {
-        let (me, trusted) = (Identity::load()?.public, roles::load(self.r)?);
-        let mut files = vec![];
-        for (shard, tip) in tips {
-            let mut entries = self.entries(tip, now().saturating_sub(TTL))?;
-            entries.retain(|e| !trusted.contains_key(&e.key));
-            let strangers = entries.iter()
-                .map(|e| (e.key.clone(), Access { label: String::new(), role: "member".into(), paths: vec![] }))
-                .collect();
-            files.extend(replay(&entries, &strangers, &me, shard).keys().cloned());
-        }
-        Ok(files)
-    }
-
-    /// The answer to a claim. It names only the caller's own paths, never a stranger's text.
-    fn claimed(&self, paths: &[String]) -> Res<Value> {
-        let ignored = self.ignored(&self.read_tips("crew-tips").unwrap_or_default())?;
-        let both: Vec<&str> = paths.iter().filter(|p| ignored.contains(p)).map(String::as_str).collect();
-        let mut out = json!({"claimed": paths});
-        if !both.is_empty() {
-            out["warning"] = json!(format!("also claimed by a key you have not trusted: {}. Neither side is \
-                                            protected until you both run `crew trust`; see `crew who`", both.join(", ")));
-        }
-        Ok(out)
-    }
-
-    fn claims(&self) -> Res<Map<String, Value>> {
-        self.claims_at(&self.fetch()?)
-    }
-
-    /// The id that owns this worktree's claims: its key and its session name.
-    fn owner(&self) -> Res<String> {
-        Ok(format!("{}/{}", Identity::load()?.public, self.me().unwrap_or_default()))
-    }
-
-    /// A signed commit holding one event, on top of `parent`.
-    fn entry(&self, id: &Identity, parent: Option<&String>, event: &Value) -> Res<String> {
-        let mut full = event.clone();
-        full["session"] = json!(self.me());
-        full["time"] = json!(now());
-        let text = full.to_string();
-        let sig = id.sign(&identity::message(parent.map_or("", String::as_str), &text));
-        let body = json!({"v": 2, "key": id.public, "sig": sig, "event": text}).to_string();
-        let empty = self.r.run(&["mktree"], &[], Some(b""))?.trim().to_string();
-        let parents: Vec<&str> = parent.into_iter().map(String::as_str).collect();
-        self.r.commit_tree(&empty, &parents, &body)
-    }
-
-    /// Append signed events, one per shard, all or nothing; retry if another session wrote first.
-    /// The first try uses the board as last seen, which saves a round trip when nobody has written.
-    /// A refusal is only final when it is based on a fresh fetch.
-    fn post(&self, plan: impl Fn(&Map<String, Value>) -> Res<Vec<(String, Value)>>) -> Res<Vec<Value>> {
+    fn signed_lock(&self, who: &Who, paths: &[String], task: &str) -> Res<String> {
+        let t = now();
+        let event = json!({"session": who.session, "time": t, "until": t + TTL, "task": task, "files": paths}).to_string();
         let id = Identity::load()?;
-        // with a member list, always fetch: a removed member must stop at once
-        let mut cached = if roles::has_owner(self.r)? { None } else { self.read_tips("crew-tips") };
-        for attempt in 0..60u64 {
-            let (tips, fresh) = match cached.take() {
-                Some(tips) => (tips, false),
-                None => (self.fetch()?, true),
-            };
-            let events = match plan(&self.claims_at(&tips)?) {
-                Ok(events) if !events.is_empty() || fresh => events,
-                Err(e) if fresh => return Err(e),
-                _ => continue,
-            };
-            if events.is_empty() {
-                return Ok(vec![]);
-            }
-            let mut args: Vec<String> = ["push", "-q", "--atomic", "--no-verify"].map(String::from).to_vec();
-            let mut specs = vec![];
-            let mut new = vec![];
-            for (shard, event) in &events {
-                let commit = self.entry(&id, tips.get(shard), event)?;
-                args.push(format!("--force-with-lease={BOARD}{shard}:{}", tips.get(shard).map_or("", String::as_str)));
-                specs.push(format!("{commit}:{BOARD}{shard}"));
-                new.push((shard.clone(), commit));
-            }
-            args.push(REMOTE.into());
-            args.extend(specs);
-            if self.r.raw(&strs(&args))?.code == 0 {
-                let mut known = self.read_tips("crew-tips").unwrap_or_default();
-                for (shard, commit) in new {
-                    self.r.g(&["update-ref", &format!("{SEEN}{shard}"), &commit])?;
-                    known.insert(shard, commit);
+        let body = json!({"v": 3, "key": id.public, "sig": id.sign(&lock_message(&event)), "event": event}).to_string();
+        // the empty tree is built into Git, so no extra process is needed to make it
+        self.r.commit_tree("4b825dc642cb6eb9a060e54bf8d69288fbee4904", &[], &body)
+    }
+
+    /// Take or renew the claim on every path, or none of them. The first try uses the board as
+    /// last seen, so an uncontested claim is one push. A refusal always rests on a fresh fetch.
+    fn acquire(&self, who: &Who, paths: &[String], task: &str, limit: bool) -> Res<()> {
+        let wanted: BTreeMap<String, &String> = paths.iter().map(|p| (lock_id(p), p)).collect();
+        let (mut view, mut fresh) = if who.listed { (self.fetch()?, true) } else { (self.view()?, false) };
+        let mut commit = None;
+        let mut last = String::new();
+        for attempt in 0..20u32 {
+            let busy = who.busy(&view, paths);
+            let held = view.iter().filter(|(id, l)| who.mine(l) && l.until > now() && !wanted.contains_key(*id)).count();
+            let too_many = limit && held + wanted.len() > MAX_HELD;
+            if busy.is_empty() && !too_many {
+                if commit.is_none() {
+                    commit = Some(self.signed_lock(who, paths, task)?);
                 }
-                self.write_tips("crew-tips", &known)?;
-                return Ok(events.into_iter().map(|(_, e)| e).collect());
+                let new = commit.clone().unwrap_or_default();
+                let changes: Vec<_> = wanted.keys()
+                    .map(|id| (format!("{LOCK}{id}"), view.get(id).map(|l| l.sha.clone()).unwrap_or_default(), new.clone()))
+                    .collect();
+                match self.swap(&changes)? {
+                    Ok(()) => return Ok(()),
+                    Err(e) => last = e,
+                }
+                if fresh {
+                    let mut noise = [0u8; 2];
+                    let _ = getrandom::fill(&mut noise);
+                    let ceiling = (100u64 << attempt.min(5)).min(3000);
+                    std::thread::sleep(Duration::from_millis(u64::from(u16::from_le_bytes(noise)) % ceiling));
+                }
+            } else if fresh {
+                return Err(if busy.is_empty() {
+                    format!("too many: a session may hold {MAX_HELD} files; land or release some first")
+                } else {
+                    format!("busy: {}", busy.join("; "))
+                });
             }
-            if fresh {
-                let mut noise = [0u8; 2];
-                let _ = getrandom::fill(&mut noise);
-                let ceiling = (100u64 << attempt.min(5)).min(3000);
-                std::thread::sleep(Duration::from_millis(u64::from(u16::from_le_bytes(noise)) % ceiling));
-            }
+            view = self.fetch()?;
+            fresh = true;
         }
-        Err("could not update the board; is the remote reachable and writable?".into())
+        Err(format!("could not update the board; is the remote reachable and writable?\n{last}"))
     }
 
     /// Path relative to the repository root; anything outside is refused.
@@ -321,7 +265,7 @@ impl Fleet<'_> {
         }
     }
 
-    pub fn join(&self, name: Option<&str>, task: &str) -> Res<Value> {
+    pub fn join(&self, name: Option<&str>) -> Res<Value> {
         let name = name.map(String::from).unwrap_or_else(|| {
             let host = std::process::Command::new("hostname").output().ok()
                 .map(|o| String::from_utf8_lossy(&o.stdout).split('.').next().unwrap_or("").trim().to_string())
@@ -330,18 +274,27 @@ impl Fleet<'_> {
         });
         let name: String = name.chars()
             .map(|c| if c.is_alphanumeric() || "_.-".contains(c) { c } else { '-' }).take(40).collect();
+        // find out now, not at the first claim, that this account cannot push
+        if self.r.head().is_some() {
+            let got = self.r.raw(&["push", "--dry-run", "--no-verify", "-q", REMOTE, &format!("HEAD:{LOCK}write-check")])?;
+            if got.code != 0 {
+                return Err(format!("cannot push to the remote, so claims will not work; ask for write access\n{}", got.stderr));
+            }
+        }
         fs::write(self.r.gitdir.join("crew-session"), &name).map_err(|e| e.to_string())?;
-        let tips = self.fetch()?;
-        self.write_tips("crew-news", &tips)?; // read from now
-        let task: String = task.chars().take(200).collect();
-        self.post(|_| Ok(vec![("0".into(), json!({"type": "joined", "text": task}))]))?;
-        Ok(json!({"session": name}))
+        let view = self.fetch()?;
+        self.mark_read(&view, &self.who_am_i()?)?;
+        let mut out = json!({"session": name});
+        if !self.r.g(&["ls-remote", REMOTE, "refs/crew/board/*"])?.trim().is_empty() {
+            out["warning"] = json!("this repository has a board from an older crew. Old and new versions do not \
+                                    see each other's claims, so everyone must upgrade");
+        }
+        Ok(out)
     }
 
     /// What others would ignore is refused here, with the reason.
-    fn allowed(&self, paths: &[String]) -> Res<()> {
-        let me = Identity::load()?.public;
-        let Some(access) = roles::load(self.r)?.remove(&me) else {
+    fn allowed(&self, who: &Who, paths: &[String]) -> Res<()> {
+        let Some(access) = who.known.get(&who.key) else {
             return Err("not allowed: your key is not on the member list; give the owner the output of `crew key`".into());
         };
         let bad: Vec<&str> = paths.iter().filter(|p| !access.may_claim(p)).map(String::as_str).collect();
@@ -354,14 +307,14 @@ impl Fleet<'_> {
 
     /// Refuse to work on an old copy: files changed on main that this worktree does not have yet.
     fn current(&self, paths: &[String]) -> Res<()> {
-        let range = format!("HEAD...refs/remotes/{REMOTE}/{}", self.main_branch());
+        let range = format!("HEAD...{}", self.upstream());
         let mut args = vec!["--literal-pathspecs", "diff", "--no-renames", "--name-only", "-z", &range, "--"];
         args.extend(paths.iter().map(String::as_str));
         let got = self.r.raw(&args)?;
         if got.code != 0 {
             return Ok(()); // no commit here yet, or no main on the remote
         }
-        let old = split0(&self.r.g(&args)?);
+        let old = split0(&String::from_utf8_lossy(&got.stdout));
         if old.is_empty() {
             Ok(())
         } else {
@@ -371,75 +324,95 @@ impl Fleet<'_> {
 
     pub fn claim(&self, paths: &[String], task: &str) -> Res<Value> {
         self.need_me()?;
-        let me = self.owner()?;
+        let who = self.who_am_i()?;
         let paths = paths.iter().map(|p| self.rel(p)).collect::<Res<Vec<_>>>()?;
-        self.allowed(&paths)?;
-        let known = self.read_tips("crew-tips").unwrap_or_default();
-        let claims = self.claims_at(&known)?; // nobody can take a claim of ours while it is fresh
-        let fresh = |p: &String| claims.get(p).is_some_and(|c| c["owner"] == json!(me) && c["until"].as_u64().unwrap_or(0) > now() + TTL / 2);
-        if paths.iter().all(fresh) {
-            self.current(&paths)?;
-            return self.claimed(&paths);
+        self.allowed(&who, &paths)?;
+        let view = self.view()?;
+        let fresh = |p: &String| view.get(&lock_id(p)).is_some_and(|l| who.mine(l) && l.until > now() + TTL / 2);
+        if !paths.iter().all(fresh) {
+            let short: String = task.chars().take(120).collect();
+            self.acquire(&who, &paths, &short, true)?;
+            self.fetch()?; // main may have moved just before the claim was taken
         }
-        let short: String = task.chars().take(120).collect();
-        self.post(|claims| {
-            let taken: Vec<String> = paths.iter().filter_map(|p| {
-                let c = claims.get(p)?;
-                let by = c["by"].as_str()?;
-                let t = c["task"].as_str().unwrap_or("");
-                (c["owner"] != json!(me)).then(|| if t.is_empty() { format!("{p} (held by {by})") } else { format!("{p} (held by {by}: {t})") })
-            }).collect();
-            if !taken.is_empty() {
-                return Err(format!("busy: {}", taken.join("; ")));
-            }
-            Ok(by_shard(&paths).into_iter()
-                .map(|(shard, files)| (shard, json!({"type": "claimed", "files": files, "text": short})))
-                .collect())
-        })?;
         self.current(&paths)?;
-        self.claimed(&paths)
+        Ok(json!({"claimed": paths}))
     }
 
-    /// `changed` are landed files: their shards must move, claimed or not, so that a session
-    /// pushing from an old view is rejected and fetches the new main.
-    pub fn release(&self, text: &str, extra: Option<Value>, changed: &[String]) -> Res<Value> {
-        self.need_me()?;
-        let me = self.owner()?;
-        let events = self.post(|claims| {
-            let mut mine: Vec<String> = claims.iter().filter(|(_, c)| c["owner"] == json!(me)).map(|(p, _)| p.clone()).collect();
-            let unclaimed: Vec<String> = changed.iter().take(500).filter(|p| !mine.contains(p)).cloned().collect();
-            mine.extend(unclaimed);
-            let mut groups = by_shard(&mine);
-            if groups.is_empty() && extra.is_some() {
-                groups.insert("0".into(), vec![]); // a landing is announced even with no claims
+    /// Keep this session's claims alive while it is working.
+    pub fn renew(&self) -> Res<()> {
+        let who = self.who_am_i()?;
+        let due: Vec<String> = self.view()?.iter()
+            .filter(|(_, l)| who.mine(l) && l.until > now() && l.until <= now() + TTL / 2)
+            .filter_map(|(id, l)| l.files.iter().find(|f| lock_id(f) == *id).cloned())
+            .collect();
+        if due.is_empty() {
+            return Ok(());
+        }
+        self.acquire(&who, &due, "", false)?;
+        self.fetch().map(|_| ())
+    }
+
+    /// Remove claims for which `pick` is true. Returns the files freed.
+    fn remove(&self, pick: impl Fn(&str, &Lock) -> bool) -> Res<Vec<String>> {
+        for _ in 0..5 {
+            let view = self.fetch()?;
+            let going: Vec<(&String, &Lock)> = view.iter().filter(|(id, l)| pick(id, l)).collect();
+            if going.is_empty() {
+                return Ok(vec![]);
             }
-            Ok(groups.into_iter().enumerate().map(|(i, (shard, files))| {
-                let mut e = json!({"type": "released", "files": files, "text": text});
-                if let (0, Some(Value::Object(x))) = (i, &extra) {
-                    e.as_object_mut().expect("object").extend(x.clone()); // announce once
-                }
-                (shard, e)
-            }).collect())
-        })?;
-        let released: Vec<Value> = events.iter().flat_map(|e| e["files"].as_array().cloned().unwrap_or_default()).collect();
-        Ok(json!({"released": released}))
+            let changes: Vec<_> = going.iter()
+                .map(|(id, l)| (format!("{LOCK}{id}"), l.sha.clone(), String::new())).collect();
+            if self.swap(&changes)?.is_ok() {
+                self.fetch()?;
+                return Ok(going.iter()
+                    .map(|(id, l)| l.files.iter().find(|f| lock_id(f) == **id).map_or_else(|| (*id).clone(), |f| clean(&json!(f), 400)))
+                    .collect());
+            }
+        }
+        Err("could not update the board; try again".into())
+    }
+
+    pub fn release(&self) -> Res<Value> {
+        self.need_me()?;
+        let who = self.who_am_i()?;
+        Ok(json!({"released": self.remove(|_, l| who.mine(l))?}))
+    }
+
+    /// A person removes someone else's claim.
+    pub fn break_claims(&self, paths: &[String]) -> Res<Value> {
+        let ids = paths.iter().map(|p| self.rel(p).map(|p| lock_id(&p))).collect::<Res<Vec<_>>>()?;
+        let who = self.who_am_i()?;
+        if who.listed && !who.known.get(&who.key).is_some_and(|a| a.role == "owner") {
+            return Err("only the owner can break a claim here; ask them, or wait until it expires".into());
+        }
+        identity::ask(&format!("Remove the claim on {}? Its owner may still be editing.", paths.join(", ")))?;
+        Ok(json!({"released": self.remove(|id, _| ids.iter().any(|x| x == id))?}))
     }
 
     pub fn board(&self) -> Res<Value> {
-        let tips = self.fetch()?;
-        let mut claims = self.claims_at(&tips)?;
-        let ignored = self.ignored(&tips)?.len();
-        claims.values_mut().for_each(|c| {
-            c.as_object_mut().map(|o| o.remove("owner"));
-        });
+        let view = self.fetch()?;
+        let who = self.who_am_i()?;
+        let mut claims = Map::new();
+        let mut strangers = false;
+        for (id, l) in &view {
+            let damaged = l.key.is_empty();
+            let path = l.files.iter().find(|f| lock_id(f) == *id).map(|f| clean(&json!(f), 400))
+                .unwrap_or_else(|| format!("(unreadable claim {id})"));
+            if !who.counts(l, &path) {
+                continue;
+            }
+            strangers |= !damaged && !who.known.contains_key(&l.key);
+            let left = if damaged { Value::Null } else { json!((l.until - now()).div_ceil(60)) };
+            claims.insert(path, json!({"by": who.name(l), "task": who.task(l), "minutes_left": left}));
+        }
         let mut out = json!({"session": self.me(), "claims": claims});
-        if ignored > 0 {
-            out["warning"] = json!(format!("{ignored} claim(s) by untrusted keys are ignored; see `crew who`"));
+        if strangers {
+            out["warning"] = json!("some claims are by keys you have not trusted. They still block; `crew who` shows them");
         }
         Ok(out)
     }
 
-    /// Trusted keys, and keys seen on the board that are not trusted.
+    /// Trusted keys, and keys holding claims that are not trusted.
     pub fn who(&self) -> Res<String> {
         let trusted = roles::load(self.r)?;
         let mut out = String::new();
@@ -447,14 +420,11 @@ impl Fleet<'_> {
             let place = if a.paths.is_empty() { "everywhere".to_string() } else { clean(&json!(a.paths.join(",")), 200) };
             out += &format!("{:<9}{}  {key}  {place}\n", a.role, clean(&json!(a.label), 30));
         }
-        let mut unknown: HashMap<String, Vec<String>> = HashMap::new();
-        for tip in self.fetch()?.values() {
-            for e in self.entries(tip, 0)?.into_iter().filter(|e| !trusted.contains_key(&e.key)) {
-                let names = unknown.entry(e.key).or_default();
-                let name = e.event["session"].as_str().unwrap_or("").to_string();
-                if !names.contains(&name) && names.len() < 5 {
-                    names.push(name);
-                }
+        let mut unknown: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for l in self.fetch()?.into_values().filter(|l| !l.key.is_empty() && !trusted.contains_key(&l.key)) {
+            let names = unknown.entry(l.key).or_default();
+            if !names.contains(&l.session) && names.len() < 5 {
+                names.push(l.session);
             }
         }
         for (key, names) in unknown {
@@ -463,46 +433,88 @@ impl Fleet<'_> {
         Ok(out)
     }
 
-    /// Events from other sessions that this one has not seen.
-    pub fn news(&self) -> Res<Vec<Value>> {
-        let tips = self.fetch()?;
-        let seen = self.read_tips("crew-news").unwrap_or_default();
-        let mut entries = vec![];
-        for (shard, tip) in &tips {
-            let range = match seen.get(shard) {
-                Some(old) if old == tip => continue,
-                Some(old) => format!("{old}..{tip}"),
-                None => tip.clone(),
-            };
-            entries.extend(self.entries(&range, 0)?);
-        }
-        if entries.is_empty() {
+    fn read_marker(&self) -> Value {
+        fs::read_to_string(self.r.gitdir.join("crew-news")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null)
+    }
+
+    /// Remember who held what and where main was, so `news` reports only changes.
+    fn mark_read(&self, view: &View, who: &Who) -> Res<()> {
+        let locks: Map<String, Value> = view.iter().filter(|(_, l)| !who.mine(l) && l.until > now())
+            .map(|(id, l)| (id.clone(), json!({"owner": format!("{}/{}", l.key, l.session), "by": who.name(l),
+                "known": who.known.contains_key(&l.key),
+                "file": l.files.iter().find(|f| lock_id(f) == *id).map(|f| clean(&json!(f), 200))}))).collect();
+        let main = self.r.raw(&["rev-parse", "-q", "--verify", &self.upstream()])?;
+        let main = String::from_utf8_lossy(&main.stdout).trim().to_string();
+        fs::write(self.r.gitdir.join("crew-news"), json!({"main": main, "locks": locks}).to_string()).map_err(|e| e.to_string())
+    }
+
+    /// Commits that arrived on main since `old`. Their text is shown only if a trusted key signed it.
+    fn landed(&self, old: &str, who: &Who) -> Res<Vec<Value>> {
+        if old.len() < 40 || !old.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Ok(vec![]);
         }
-        entries.sort_by_key(|e| e.event["time"].as_u64().unwrap_or(0));
-        self.write_tips("crew-news", &tips)?;
-        let (trusted, mine, me) = (roles::load(self.r)?, Identity::load()?.public, self.me().unwrap_or_default());
-        let mut unknown = 0;
+        let range = format!("{old}..{}", self.upstream());
+        let got = self.r.raw(&["log", "--reverse", "-n", "20", "--format=%H%x00%B%x00%x00", &range])?;
         let mut events = vec![];
-        for Entry { key, mut event } in entries {
-            let Some(access) = trusted.get(&key) else {
-                unknown += 1;
-                continue;
-            };
-            let session = event["session"].as_str().unwrap_or("").to_string();
-            if (key == mine && session == me) || access.role == "observer" {
+        for record in String::from_utf8_lossy(&got.stdout).split("\0\0\n") {
+            let Some((sha, body)) = record.split_once('\0') else { continue };
+            let subject = body.lines().next().unwrap_or("");
+            let signer = body.lines().rev().find_map(|l| l.strip_prefix("Crew-Signed: ")).and_then(|l| {
+                let mut it = l.split(' ');
+                let (key, session, sig) = (it.next()?, it.next()?, it.next()?);
+                identity::verify(key, &land_message(session, subject), sig).then_some((key, session))
+            });
+            if signer.is_some_and(|(k, s)| k == who.key && s == who.session) {
                 continue;
             }
-            event["by"] = json!(if key == mine { session } else { format!("{}/{session}", access.label) });
-            event["files"] = json!(list(&event["files"]));
-            events.push(event);
+            let changed = split0(&self.r.g(&["diff-tree", "--no-commit-id", "--name-only", "--no-renames", "-r", "-z", "--root", sha])?);
+            let changed: Vec<String> = changed.iter().take(50).map(|f| clean(&json!(f), 200)).collect();
+            events.push(match signer.and_then(|(k, s)| Some((k, s, who.known.get(k)?))) {
+                Some((key, session, a)) => {
+                    let session = clean(&json!(session), 40);
+                    let by = if key == who.key { session } else { format!("{}/{session}", a.label) };
+                    json!({"type": "landed", "by": by, "commit": short(sha), "text": clean(&json!(subject), 200), "changed": changed})
+                }
+                None => json!({"type": "pushed", "commit": short(sha), "changed": changed}),
+            });
         }
-        if events.len() > 30 {
-            events.drain(..events.len() - 30);
+        Ok(events)
+    }
+
+    /// What other sessions did since the last look.
+    pub fn news(&self) -> Res<Vec<Value>> {
+        let view = self.fetch()?;
+        let who = self.who_am_i()?;
+        let seen = self.read_marker();
+        let mut events = self.landed(seen["main"].as_str().unwrap_or(""), &who)?;
+        let before = seen["locks"].as_object().cloned().unwrap_or_default();
+        let mut claimed: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut released: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut unknown = 0;
+        for (id, l) in &view {
+            let owner = format!("{}/{}", l.key, l.session);
+            if who.mine(l) || l.until <= now() || before.get(id).is_some_and(|b| b["owner"] == json!(owner)) {
+                continue;
+            }
+            match l.files.iter().find(|f| lock_id(f) == *id) {
+                Some(f) if who.known.contains_key(&l.key) => claimed.entry(who.name(l)).or_default().push(clean(&json!(f), 200)),
+                _ => unknown += 1,
+            }
+        }
+        for (id, b) in &before {
+            if !view.contains_key(id) && b["known"] == true {
+                if let (Some(by), Some(file)) = (b["by"].as_str(), b["file"].as_str()) {
+                    released.entry(by.into()).or_default().push(file.into());
+                }
+            }
+        }
+        for (kind, group) in [("claimed", claimed), ("released", released)] {
+            events.extend(group.into_iter().map(|(by, files)| json!({"type": kind, "by": by, "files": files})));
         }
         if unknown > 0 {
             events.push(json!({"type": "unknown", "count": unknown}));
         }
+        self.mark_read(&view, &who)?;
         Ok(events)
     }
 
@@ -513,11 +525,10 @@ impl Fleet<'_> {
         loop {
             seen.extend(self.news()?);
             let done = if paths.is_empty() {
-                seen.iter().any(|e| e["type"] == "landed")
+                seen.iter().any(|e| e["type"] == "landed" || e["type"] == "pushed")
             } else {
-                let claims = self.claims()?;
-                let me = json!(self.owner()?);
-                !paths.iter().any(|p| claims.get(p).is_some_and(|c| c["owner"] != me))
+                let (who, view) = (self.who_am_i()?, self.view()?);
+                who.busy(&view, &paths).is_empty()
             };
             if done || Instant::now() >= end {
                 return Ok(json!({"ready": done, "news": seen}));
@@ -538,16 +549,13 @@ impl Fleet<'_> {
         let dirty: Vec<String> = ["staged", "changed", "new"].iter()
             .flat_map(|k| s[*k].as_array().into_iter().flatten())
             .filter_map(|p| p.as_str().map(String::from)).collect();
-        let owner = json!(self.owner()?);
-        let claims = self.claims_at(&self.read_tips("crew-tips").unwrap_or_default())?;
-        let held: Vec<&str> = dirty.iter().filter(|p| claims.get(*p).is_some_and(|c| c["owner"] != owner))
-            .map(String::as_str).collect();
-        let range = format!("HEAD..refs/remotes/{REMOTE}/{}", self.main_branch());
-        let count = |r: &str| self.r.g(&["rev-list", "--count", r]).ok().and_then(|n| n.trim().parse::<u64>().ok()).unwrap_or(0);
-        let ahead = count(&format!("refs/remotes/{REMOTE}/{}..HEAD", self.main_branch()));
+        let (who, view) = (self.who_am_i()?, self.view()?);
+        let held: Vec<&str> = dirty.iter().filter(|p| who.other(&view, p).is_some()).map(String::as_str).collect();
+        let count = |r: String| self.r.g(&["rev-list", "--count", &r]).ok().and_then(|n| n.trim().parse::<u64>().ok()).unwrap_or(0);
+        let ahead = count(format!("{}..HEAD", self.upstream()));
         s["next"] = json!(if !held.is_empty() {
             format!("others are editing {0}: take your changes out of it, or run `crew wait {0}`", held.join(" "))
-        } else if count(&range) > 0 {
+        } else if count(format!("HEAD..{}", self.upstream())) > 0 {
             "get the new work on main: crew sync".to_string()
         } else if !dirty.is_empty() || ahead > 0 {
             "when tests pass: crew land \"what you did\"".to_string()
@@ -567,19 +575,35 @@ impl Fleet<'_> {
         self.r.snapshot("before sync", true)?;
         self.r.g(&["fetch", "-q", REMOTE, &main])?;
         let code = self.r.raw(&["rebase", "-q", "--autostash", "FETCH_HEAD"])?.code;
-        if code != 0 || !self.r.status()?["conflicts"].as_array().is_some_and(Vec::is_empty) {
-            return Err("sync hit a conflict; see `crew next` (your work is in `crew snaps`)".into());
+        let conflicts: Vec<String> = self.r.status()?["conflicts"].as_array().into_iter().flatten()
+            .filter_map(|p| p.as_str().map(String::from)).collect();
+        if code != 0 || !conflicts.is_empty() {
+            let place = if conflicts.is_empty() { String::new() } else { format!(" in {}", conflicts.join(", ")) };
+            return Err(format!("sync hit a conflict{place}; see `crew next` (your work is in `crew snaps`)"));
         }
         Ok(json!({"synced": short(&self.r.head().unwrap_or_default())}))
     }
 
-    fn held_by_others(&self) -> Res<Vec<String>> {
-        let claims = self.claims()?;
-        let me = json!(self.owner()?);
-        Ok(split0(&self.r.g(&["diff", "--cached", "--no-renames", "--name-only", "-z"])?).iter().filter_map(|p| {
-            let c = claims.get(p)?;
-            (c["owner"] != me).then(|| format!("{p} (held by {})", c["by"].as_str().unwrap_or("?")))
-        }).collect())
+    /// Which of `files` other sessions hold, on a freshly fetched board.
+    fn held_by_others(&self, files: &[String]) -> Res<Vec<String>> {
+        let view = self.fetch()?;
+        Ok(self.who_am_i()?.busy(&view, files))
+    }
+
+    fn staged(&self) -> Res<Vec<String>> {
+        Ok(split0(&self.r.g(&["diff", "--cached", "--no-renames", "--name-only", "-z"])?))
+    }
+
+    fn block(&self, what: &str, files: Res<Vec<String>>) -> i32 {
+        match files.and_then(|f| self.held_by_others(&f)) {
+            Err(e) => eprintln!("crew: claims not checked: {e}"),
+            Ok(busy) if !busy.is_empty() => {
+                eprintln!("crew: {what} blocked, others are editing: {}", busy.join(", "));
+                return 1;
+            }
+            Ok(_) => {}
+        }
+        0
     }
 
     /// Pre-commit check, so claims and secrets are checked whatever tool commits.
@@ -589,65 +613,85 @@ impl Fleet<'_> {
             eprintln!("crew: commit blocked, possible secrets:\n  {}", found.join("\n  "));
             return Ok(1);
         }
-        match self.held_by_others() {
-            Err(e) => eprintln!("crew: claims not checked: {e}"),
-            Ok(busy) if !busy.is_empty() => {
-                eprintln!("crew: commit blocked, others are editing: {}", busy.join(", "));
+        Ok(self.block("commit", self.staged()))
+    }
+
+    /// Pre-push check: a plain `git push` to main must not overwrite claimed files either.
+    /// `lines` is what Git gives the hook: local ref, local commit, remote ref, remote commit.
+    pub fn guard_push(&self, lines: &str) -> Res<i32> {
+        let main = format!("refs/heads/{}", self.main_branch());
+        for line in lines.lines() {
+            let part: Vec<&str> = line.split(' ').collect();
+            if part.len() != 4 || part[2] != main || part[1].bytes().all(|b| b == b'0') {
+                continue;
+            }
+            let range = format!("{}...{}", self.upstream(), part[1]);
+            let files = self.r.g(&["diff", "--name-only", "--no-renames", "-z", &range]).map(|o| split0(&o));
+            if self.block("push", files) != 0 {
                 return Ok(1);
             }
-            Ok(_) => {}
         }
         Ok(0)
     }
 
-    /// Turn all of this session's work into one commit on main and tell everyone.
+    /// Turn all of this session's work into one commit on main and tell everyone. Every changed
+    /// file is claimed first, and main moves and the claims go in the same push.
     pub fn land(&self, message: &str) -> Res<Value> {
-        self.need_me()?;
+        let session = self.need_me()?;
         if self.r.operation().is_some() || !self.r.status()?["conflicts"].as_array().is_some_and(Vec::is_empty) {
             return Err("a merge or rebase is unfinished; see `crew next`".into());
         }
         let main = self.main_branch();
-        self.r.g(&["fetch", "-q", REMOTE, &main])?;
-        let base = self.r.g(&["merge-base", "HEAD", "FETCH_HEAD"])?.trim().to_string();
+        self.fetch()?;
+        let who = self.who_am_i()?;
+        let base = self.r.g(&["merge-base", "HEAD", &self.upstream()])?.trim().to_string();
         let before = self.r.snapshot("before land", true)?;
         let head = before["head"].as_str().ok_or("make a first commit before landing")?;
         self.r.g(&["add", "-A"])?;
         self.r.g(&["reset", "-q", "--soft", &base])?; // fold small local commits into one
         let found = self.r.secrets()?;
-        let busy = self.held_by_others()?;
-        let staged = split0(&self.r.g(&["diff", "--cached", "--no-renames", "--name-only", "-z"])?);
-        let role = self.allowed(&staged);
-        let empty = self.r.raw(&["diff", "--cached", "--quiet"])?.code == 0;
-        if !found.is_empty() || empty || !busy.is_empty() || role.is_err() {
+        let staged = self.staged()?;
+        let ready = if !found.is_empty() {
+            Err(format!("not landed, possible secrets:\n  {}", found.join("\n  ")))
+        } else if staged.is_empty() {
+            Err("nothing to land".into())
+        } else {
+            self.allowed(&who, &staged).and_then(|_| self.acquire(&who, &staged, "landing", false)).map_err(|e| {
+                match e.strip_prefix("busy: ") {
+                    Some(busy) => {
+                        let files: Vec<&str> = busy.split("; ").filter_map(|b| b.split_once(" (held by ").map(|x| x.0)).collect();
+                        format!("not landed, you changed files others are editing: {busy}. Take those changes out, or \
+                                 wait with `crew wait {}`, then run `crew sync` and land again", files.join(" "))
+                    }
+                    None => format!("not landed, {e}"),
+                }
+            })
+        };
+        if let Err(e) = ready {
             self.r.g(&["reset", "-q", "--soft", head])?;
             self.r.g(&["read-tree", before["index"].as_str().unwrap_or(head)])?;
-            return Err(if let Err(e) = role {
-                format!("not landed, {e}")
-            } else if !busy.is_empty() {
-                let files: Vec<&str> = busy.iter().filter_map(|b| b.split_once(" (held by ").map(|x| x.0)).collect();
-                format!("not landed, you changed files others are editing: {}. Take those changes out, or wait with \
-                         `crew wait {}`, then run `crew sync` and land again", busy.join(", "), files.join(" "))
-            } else if empty {
-                "nothing to land".into()
-            } else {
-                format!("not landed, possible secrets:\n  {}", found.join("\n  "))
-            });
+            return Err(e);
         }
-        self.r.g(&["commit", "-q", "-m", message])?;
-        for attempt in 0..10 {
-            if attempt > 0 {
-                self.r.g(&["fetch", "-q", REMOTE, &main])?; // main was just fetched for the first try
-            }
-            if self.r.raw(&["rebase", "-q", "FETCH_HEAD"])?.code != 0 {
+        let id = Identity::load()?;
+        let subject = message.lines().next().unwrap_or("").trim_end();
+        let signed = format!("{message}\n\nCrew-Signed: {} {session} {}", id.public, id.sign(&land_message(&session, subject)));
+        self.r.g(&["commit", "-q", "-m", &signed])?;
+        for _ in 0..10 {
+            let view = self.fetch()?;
+            if self.r.raw(&["rebase", "-q", &self.upstream()])?.code != 0 {
                 self.r.raw(&["rebase", "--abort"])?;
                 return Err(format!("your commit conflicts with new work on {main}; run `crew sync` and resolve"));
             }
-            let files = split0(&self.r.g(&["diff", "--name-only", "-z", "HEAD~1", "HEAD"])?);
+            let files = split0(&self.r.g(&["diff", "--name-only", "--no-renames", "-z", "HEAD~1", "HEAD"])?);
+            if let Some(lost) = files.iter().find(|f| !view.get(&lock_id(f)).is_some_and(|l| who.mine(l))) {
+                return Err(format!("not pushed: the claim on {lost} was removed or expired. Your commit is kept; run `crew land` again"));
+            }
             let sha = self.r.head().unwrap_or_default();
-            if self.r.raw(&["push", "-q", REMOTE, &format!("HEAD:refs/heads/{main}")])?.code == 0 {
-                let text: String = message.chars().take(200).collect();
-                let shown: Vec<&String> = files.iter().take(50).collect();
-                self.release(&text, Some(json!({"type": "landed", "commit": short(&sha), "changed": shown})), &files)?;
+            let mut changes: Vec<_> = view.iter().filter(|(_, l)| who.mine(l))
+                .map(|(id, l)| (format!("{LOCK}{id}"), l.sha.clone(), String::new())).collect();
+            changes.push((format!("refs/heads/{main}"), self.r.g(&["rev-parse", "HEAD~1"])?.trim().to_string(), sha.clone()));
+            if self.swap(&changes)?.is_ok() {
+                self.fetch()?;
                 return Ok(json!({"commit": short(&sha), "files": files}));
             }
         }
@@ -685,27 +729,29 @@ pub fn tell(events: &[Value]) -> String {
     events.iter().filter_map(|e| match e["type"].as_str()? {
         "landed" => Some(format!("{} landed {} \"{}\" changing {}. Run `crew sync` to get it.",
             s(e, "by"), s(e, "commit"), s(e, "text"), joined(&e["changed"]))),
-        "unknown" => Some(format!("Ignored {} board entries signed by keys you have not trusted. A person can review them with `crew who`.", e["count"])),
+        "pushed" => Some(format!("Commit {} arrived on main changing {}. Run `crew sync` to get it.",
+            s(e, "commit"), joined(&e["changed"]))),
+        "unknown" => Some(format!("{} files were claimed by keys you have not trusted. A person can review them with `crew who`.", e["count"])),
         "claimed" => Some(format!("{} claimed {}.", s(e, "by"), joined(&e["files"]))),
-        "released" if !joined(&e["files"]).is_empty() => Some(format!("{} released {}.", s(e, "by"), joined(&e["files"]))),
+        "released" => Some(format!("{} released {}.", s(e, "by"), joined(&e["files"]))),
         _ => None,
     }).collect::<Vec<_>>().join("\n")
 }
-
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Anyone with push access writes the board: damaged or edited entries must be ignored, not crash.
+    /// Anyone with push access can write a claim ref: damaged or edited ones must not crash,
+    /// and must never be read as a different claim.
     #[test]
-    fn rejects_damaged_and_edited_entries() {
+    fn rejects_damaged_and_edited_claims() {
         let id = Identity::from_seed([7; 32]);
-        let text = r#"{"type":"claimed","session":"a","files":["x"],"time":1}"#;
-        let sig = id.sign(&identity::message("parent", text));
-        let good = json!({"v": 1, "key": id.public, "sig": sig, "event": text}).to_string();
-        assert!(parse_entry(&good, "parent").is_some());
-        assert!(parse_entry(&good, "other-parent").is_none(), "an entry cannot be moved");
+        let text = json!({"session": "a", "files": ["x"], "time": now(), "until": now() + TTL}).to_string();
+        let good = json!({"v": 3, "key": id.public, "sig": id.sign(&lock_message(&text)), "event": text}).to_string();
+        let at_x = lock_id("x");
+        assert_eq!(parse_lock("s", &good, &at_x).key, id.public);
+        assert!(parse_lock("s", &good, &lock_id("y")).key.is_empty(), "a claim cannot be moved to another file");
         let mut state: u64 = 0x9e3779b97f4a7c15;
         let alphabet = br#"{}[]":,0123456789eE+-.\untfl abc"#;
         for _ in 0..20_000 {
@@ -715,9 +761,8 @@ mod tests {
             state ^= state << 17;
             let at = state as usize % bytes.len();
             bytes[at] = alphabet[(state >> 32) as usize % alphabet.len()];
-            if let Some(e) = parse_entry(&String::from_utf8_lossy(&bytes), "parent") {
-                assert_eq!(e.event["files"], json!(["x"]), "a changed entry was accepted with different content");
-            }
+            let l = parse_lock("s", &String::from_utf8_lossy(&bytes), &at_x);
+            assert!(l.key.is_empty() || l.files == ["x"], "a changed entry was accepted with different content");
         }
     }
 }

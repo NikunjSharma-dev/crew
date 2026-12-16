@@ -28,7 +28,7 @@ impl Access {
 }
 
 fn common(repo: &Repo, name: &str) -> Res<PathBuf> {
-    Ok(repo.root.join(repo.g(&["rev-parse", "--git-common-dir"])?.trim()).join(name))
+    Ok(repo.common().join(name))
 }
 
 fn owner(repo: &Repo) -> Res<Option<String>> {
@@ -100,10 +100,10 @@ fn publish(repo: &Repo, version: u64, members: &Map<String, Value>) -> Res<()> {
 }
 
 /// Pin the owner of this repository's board. With no key, this machine becomes the owner.
-pub fn set_owner(repo: &Repo, key: Option<&str>, yes: bool) -> Res<String> {
+pub fn set_owner(repo: &Repo, key: Option<&str>) -> Res<String> {
     let me = Identity::load()?.public;
     let key = key.unwrap_or(&me);
-    identity::confirm(key, "Make this key the owner? It decides who may claim files here.", yes)?;
+    identity::confirm(key, "Make this key the owner? It decides who may claim files here.")?;
     if let Some(old) = owner(repo)? {
         if old != key {
             return Err("an owner is already set; delete .git/crew-owner yourself to change it".into());
