@@ -1,3 +1,5 @@
 target/
 __pycache__/
 .claude/settings.local.json
+fuzz/artifacts/
+verify_score.json

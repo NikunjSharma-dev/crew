@@ -1,0 +1,30 @@
+[package]
+name = "crew-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+arbitrary = { version = "1", features = ["derive"] }
+git-crew = { path = ".." }
+serde_json = "1"
+
+[[bin]]
+name = "claim_payload"
+path = "fuzz_targets/claim_payload.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sig_verify"
+path = "fuzz_targets/sig_verify.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
