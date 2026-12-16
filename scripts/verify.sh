@@ -120,7 +120,7 @@ m = {
 }
 detail = {k: e2e[k] for k in e2e if k.endswith("_ms")}
 
-R = dict(CLAIM=300.0, REL=300.0, STATUS=150.0, CHECK=150.0, COLD=400.0, OPS=10.0, BLOAT=500.0, CRYPTO=70.0)
+R = dict(CLAIM=160.0, REL=140.0, STATUS=125.0, CHECK=25.0, COLD=190.0, OPS=7.4, BLOAT=540.0, CRYPTO=62.0)
 cap = lambda x: min(x, 3.0)
 terms = {
     "claim":  (0.30, cap(R["CLAIM"] / max(m["p95_claim_ms"], 1e-3))),
