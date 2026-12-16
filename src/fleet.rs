@@ -326,6 +326,24 @@ impl Fleet<'_> {
         }
     }
 
+    /// Are the claims in our copy of the board still what the remote holds? A person may have
+    /// broken one, or it may have been replaced, since we last looked. One cheap round trip, no objects.
+    fn still_there(&self, view: &View, paths: &[String]) -> bool {
+        let refs: Vec<String> = paths.iter().map(|p| format!("{LOCK}{}", lock_id(p))).collect();
+        let mut args = vec!["ls-remote", REMOTE];
+        args.extend(refs.iter().map(String::as_str));
+        let Ok(got) = self.r.raw(&args) else { return false };
+        if got.code != 0 {
+            return false;
+        }
+        let text = String::from_utf8_lossy(&got.stdout).into_owned();
+        let remote: HashMap<&str, &str> = text.lines().filter_map(|l| l.split_once('\t')).map(|(sha, name)| (name, sha)).collect();
+        paths.iter().all(|p| {
+            let id = lock_id(p);
+            remote.get(format!("{LOCK}{id}").as_str()).is_some_and(|sha| view.get(&id).is_some_and(|l| l.sha == *sha))
+        })
+    }
+
     pub fn claim(&self, paths: &[String], task: &str) -> Res<Value> {
         self.need_me()?;
         let who = self.who_am_i()?;
@@ -333,7 +351,7 @@ impl Fleet<'_> {
         self.allowed(&who, &paths)?;
         let view = self.view()?;
         let fresh = |p: &String| view.get(&lock_id(p)).is_some_and(|l| who.mine(l) && l.until > now() + TTL / 2);
-        if !paths.iter().all(fresh) {
+        if !(paths.iter().all(fresh) && self.still_there(&view, &paths)) {
             let short: String = task.chars().take(120).collect();
             self.acquire(&who, &paths, &short, true)?;
             self.fetch()?; // main may have moved just before the claim was taken

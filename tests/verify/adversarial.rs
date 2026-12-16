@@ -169,3 +169,17 @@ fn hostile_text_in_claims_is_cleaned() {
         assert!(!s.chars().any(|c| c.is_control() || matches!(c as u32, 0x200B..=0x200F | 0x202A..=0x202E)), "unclean text: {s:?}");
     }
 }
+
+#[test]
+fn claiming_again_after_the_remote_claim_changed_really_claims() {
+    let w = world();
+    assert!(w.crew("s0", &["claim", "a.txt"]).ok);
+    // the claim is replaced by an expired one (or removed by a person) behind this session's back
+    w.expire("s0", "a.txt");
+    assert!(w.crew("s0", &["claim", "a.txt"]).ok);
+    assert!(w.board("s1")["claims"]["a.txt"].is_object(), "claim reported but not taken");
+    assert!(!w.crew("s1", &["claim", "a.txt"]).ok, "the file was left unprotected");
+    w.git(&w.hub, &["update-ref", "-d", &format!("refs/crew/lock/{}", lock_id("a.txt"))]);
+    assert!(w.crew("s0", &["claim", "a.txt"]).ok);
+    assert!(!w.crew("s1", &["claim", "a.txt"]).ok, "the file was left unprotected after removal");
+}
