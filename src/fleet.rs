@@ -11,9 +11,7 @@ use std::time::{Duration, Instant};
 
 const LOCK: &str = "refs/crew/lock/"; // followed by the hash of the file's path
 const SEEN: &str = "refs/crew-remote/lock/";
-const TTL: u64 = 15 * 60;
-const SKEW: u64 = 5 * 60; // how wrong another computer's clock may be
-const MAX_HELD: usize = 20;
+use crate::rules::{self, MAX_HELD, TTL};
 const REMOTE: &str = "origin";
 
 /// Make text from the shared board safe to print and to show an agent: one short line,
@@ -29,11 +27,10 @@ pub fn clean(value: &Value, limit: usize) -> String {
 
 /// The ref name for a file: FNV-1a 64 of its path, so other tools can match it.
 pub fn lock_id(path: &str) -> String {
-    let hash = path.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
-    format!("{hash:016x}")
+    format!("{:016x}", rules::fnv1a64(path.as_bytes()))
 }
 
-fn lock_message(event: &str) -> Vec<u8> {
+pub fn lock_message(event: &str) -> Vec<u8> {
     format!("crew-lock-v3\n{event}").into_bytes()
 }
 
@@ -44,15 +41,15 @@ fn land_message(session: &str, subject: &str) -> Vec<u8> {
 /// A claim as read from its ref. `key` is empty if the entry is damaged or badly signed.
 #[derive(Clone, Default)]
 pub struct Lock {
-    sha: String,
-    key: String,
-    session: String,
-    task: String,
-    until: u64,
-    files: Vec<String>,
+    pub sha: String,
+    pub key: String,
+    pub session: String,
+    pub task: String,
+    pub until: u64,
+    pub files: Vec<String>,
 }
 
-fn parse_lock(sha: &str, body: &str, id: &str) -> Lock {
+pub fn parse_lock(sha: &str, body: &str, id: &str) -> Lock {
     let damaged = Lock { sha: sha.into(), until: u64::MAX, ..Lock::default() };
     let read = || -> Option<Lock> {
         let data: Value = serde_json::from_str(body).ok()?;
@@ -61,11 +58,11 @@ fn parse_lock(sha: &str, body: &str, id: &str) -> Lock {
             return None;
         }
         let e: Value = serde_json::from_str(text).ok()?;
-        let time = e["time"].as_u64().filter(|t| *t <= now() + SKEW)?;
+        let time = e["time"].as_u64().filter(|t| rules::time_believable(*t, now()))?;
         let files: Vec<String> = e["files"].as_array()?.iter().filter_map(|x| x.as_str().map(String::from)).collect();
         files.iter().any(|f| lock_id(f) == id).then(|| Lock { sha: sha.into(), key: key.into(),
             session: clean(&e["session"], 40), task: clean(&e["task"], 120),
-            until: e["until"].as_u64().unwrap_or(0).min(time + TTL), files })
+            until: rules::effective_until(time, e["until"].as_u64().unwrap_or(0)), files })
     };
     read().unwrap_or(damaged)
 }
@@ -89,7 +86,7 @@ impl Who {
     /// Does this claim stop others? Unless a member list says who counts, an unknown key does:
     /// refusing is safe, ignoring it lets two sessions edit one file.
     fn counts(&self, l: &Lock, path: &str) -> bool {
-        if l.until <= now() {
+        if !rules::live(l.until, now()) {
             return false;
         }
         match self.known.get(&l.key) {
@@ -223,7 +220,7 @@ impl Fleet<'_> {
         for attempt in 0..20u32 {
             let busy = who.busy(&view, paths);
             let held = view.iter().filter(|(id, l)| who.mine(l) && l.until > now() && !wanted.contains_key(*id)).count();
-            let too_many = limit && held + wanted.len() > MAX_HELD;
+            let too_many = limit && !rules::within_quota(held, wanted.len());
             if busy.is_empty() && !too_many {
                 if commit.is_none() {
                     commit = Some(self.signed_lock(who, paths, task)?);

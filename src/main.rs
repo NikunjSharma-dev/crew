@@ -4,6 +4,7 @@ mod core;
 mod fleet;
 mod identity;
 mod roles;
+mod rules;
 
 use crate::core::{now, Repo, Res};
 use crate::fleet::{tell, Fleet};
