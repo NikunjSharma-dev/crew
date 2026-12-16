@@ -176,7 +176,7 @@ impl Fleet<'_> {
     }
 
     /// Read every claim, and the main branch, in one connection.
-    fn fetch(&self) -> Res<View> {
+    fn pull(&self) -> Res<()> {
         let spec = format!("+{LOCK}*:{SEEN}*");
         let main = self.main_branch(); // the `*` lets this succeed while the remote has no main yet
         let main = format!("+refs/heads/{main}*:refs/remotes/{REMOTE}/{main}*");
@@ -189,6 +189,11 @@ impl Fleet<'_> {
         if got.code != 0 {
             return Err(format!("cannot read the board: {}", got.stderr));
         }
+        Ok(())
+    }
+
+    fn fetch(&self) -> Res<View> {
+        self.pull()?;
         self.view()
     }
 
@@ -219,9 +224,9 @@ impl Fleet<'_> {
 
     /// Take or renew the claim on every path, or none of them. The first try uses the board as
     /// last seen, so an uncontested claim is one push. A refusal always rests on a fresh fetch.
-    fn acquire(&self, who: &Who, paths: &[String], task: &str, limit: bool) -> Res<()> {
+    fn acquire(&self, who: &Who, paths: &[String], task: &str, limit: bool, seed: Option<View>) -> Res<()> {
         let wanted: BTreeMap<String, &String> = paths.iter().map(|p| (lock_id(p), p)).collect();
-        let (mut view, mut fresh) = if who.listed { (self.fetch()?, true) } else { (self.view()?, false) };
+        let (mut view, mut fresh) = if who.listed { (self.fetch()?, true) } else { (match seed { Some(v) => v, None => self.view()? }, false) };
         let mut commit = None;
         let mut last = String::new();
         for attempt in 0..20u32 {
@@ -353,8 +358,8 @@ impl Fleet<'_> {
         let fresh = |p: &String| view.get(&lock_id(p)).is_some_and(|l| who.mine(l) && l.until > now() + TTL / 2);
         if !(paths.iter().all(fresh) && self.still_there(&view, &paths)) {
             let short: String = task.chars().take(120).collect();
-            self.acquire(&who, &paths, &short, true)?;
-            self.fetch()?; // main may have moved just before the claim was taken
+            self.acquire(&who, &paths, &short, true, Some(view))?;
+            self.pull()?; // main may have moved just before the claim was taken
         }
         self.current(&paths)?;
         Ok(json!({"claimed": paths}))
@@ -370,8 +375,8 @@ impl Fleet<'_> {
         if due.is_empty() {
             return Ok(());
         }
-        self.acquire(&who, &due, "", false)?;
-        self.fetch().map(|_| ())
+        self.acquire(&who, &due, "", false, None)?;
+        self.pull()
     }
 
     /// Remove claims for which `pick` is true. Returns the files freed.
@@ -385,7 +390,7 @@ impl Fleet<'_> {
             let changes: Vec<_> = going.iter()
                 .map(|(id, l)| (format!("{LOCK}{id}"), l.sha.clone(), String::new())).collect();
             if self.swap(&changes)?.is_ok() {
-                self.fetch()?;
+                self.pull()?;
                 return Ok(going.iter()
                     .map(|(id, l)| l.files.iter().find(|f| lock_id(f) == **id).map_or_else(|| (*id).clone(), |f| clean(&json!(f), 400)))
                     .collect());
@@ -664,7 +669,7 @@ impl Fleet<'_> {
             return Err("a merge or rebase is unfinished; see `crew next`".into());
         }
         let main = self.main_branch();
-        self.fetch()?;
+        self.pull()?;
         let who = self.who_am_i()?;
         let base = self.r.g(&["merge-base", "HEAD", &self.upstream()])?.trim().to_string();
         let before = self.r.snapshot("before land", true)?;
@@ -678,7 +683,7 @@ impl Fleet<'_> {
         } else if staged.is_empty() {
             Err("nothing to land".into())
         } else {
-            self.allowed(&who, &staged).and_then(|_| self.acquire(&who, &staged, "landing", false)).map_err(|e| {
+            self.allowed(&who, &staged).and_then(|_| self.acquire(&who, &staged, "landing", false, None)).map_err(|e| {
                 match e.strip_prefix("busy: ") {
                     Some(busy) => {
                         let files: Vec<&str> = busy.split("; ").filter_map(|b| b.split_once(" (held by ").map(|x| x.0)).collect();
@@ -713,7 +718,7 @@ impl Fleet<'_> {
                 .map(|(id, l)| (format!("{LOCK}{id}"), l.sha.clone(), String::new())).collect();
             changes.push((format!("refs/heads/{main}"), self.r.g(&["rev-parse", "HEAD~1"])?.trim().to_string(), sha.clone()));
             if self.swap(&changes)?.is_ok() {
-                self.fetch()?;
+                self.pull()?;
                 return Ok(json!({"commit": short(&sha), "files": files}));
             }
         }
